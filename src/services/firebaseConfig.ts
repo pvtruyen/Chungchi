@@ -13,6 +13,14 @@ export interface FirebaseWebConfig {
   firestoreDatabaseId?: string;
 }
 
+export interface FirestoreConnectionDiagnostics {
+  ok: boolean;
+  projectId: string;
+  databaseId: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 const CUSTOM_FIREBASE_CONFIG_KEY = 'gdqp_custom_firebase_config_v1';
 
 /**
@@ -89,17 +97,68 @@ function resolveInitialConfig(): FirebaseWebConfig {
   const custom = getCustomFirebaseConfig();
   if (custom) return custom;
 
+  const envConfigSnippet = (import.meta.env.VITE_FIREBASE_CONFIG || '').trim();
+  if (envConfigSnippet) {
+    const parsedEnv = parseFirebaseConfigText(envConfigSnippet);
+    if (parsedEnv) {
+      const envDbOverride = (import.meta.env.VITE_FIREBASE_DATABASE_ID || '').trim();
+      return {
+        ...parsedEnv,
+        ...(envDbOverride ? { firestoreDatabaseId: envDbOverride } : {}),
+      };
+    }
+  }
+
+  const envApiKey = (import.meta.env.VITE_FIREBASE_API_KEY || '').trim();
+  const envProjectId = (import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  const envAuthDomain = (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim();
+  const envStorageBucket = (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim();
+  const envMessagingSenderId = (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim();
+  const envAppId = (import.meta.env.VITE_FIREBASE_APP_ID || '').trim();
+  const envDatabaseId = (import.meta.env.VITE_FIREBASE_DATABASE_ID || '').trim();
+
+  // Nếu triển khai trên Vercel với dự án Firebase riêng (khác projectId mặc định),
+  // KHÔNG trộn lẫn firestoreDatabaseId hoặc các thông số từ firebase-applet-config.json!
+  const hasExternalEnvProject =
+    Boolean(envApiKey || envProjectId) &&
+    (!envProjectId || envProjectId !== appletFirebaseConfig.projectId);
+
+  if (hasExternalEnvProject) {
+    return {
+      apiKey: envApiKey,
+      authDomain: envAuthDomain || (envProjectId ? `${envProjectId}.firebaseapp.com` : ''),
+      projectId: envProjectId,
+      storageBucket: envStorageBucket || (envProjectId ? `${envProjectId}.firebasestorage.app` : ''),
+      messagingSenderId: envMessagingSenderId,
+      appId: envAppId,
+      ...(envDatabaseId ? { firestoreDatabaseId: envDatabaseId } : {}),
+    };
+  }
+
   return {
-    apiKey: import.meta.env.VITE_FIREBASE_API_KEY || appletFirebaseConfig.apiKey,
-    authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || appletFirebaseConfig.authDomain,
-    projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || appletFirebaseConfig.projectId,
-    storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || appletFirebaseConfig.storageBucket,
-    messagingSenderId:
-      import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || appletFirebaseConfig.messagingSenderId,
-    appId: import.meta.env.VITE_FIREBASE_APP_ID || appletFirebaseConfig.appId,
-    firestoreDatabaseId:
-      import.meta.env.VITE_FIREBASE_DATABASE_ID || appletFirebaseConfig.firestoreDatabaseId,
+    apiKey: envApiKey || appletFirebaseConfig.apiKey,
+    authDomain: envAuthDomain || appletFirebaseConfig.authDomain,
+    projectId: envProjectId || appletFirebaseConfig.projectId,
+    storageBucket: envStorageBucket || appletFirebaseConfig.storageBucket,
+    messagingSenderId: envMessagingSenderId || appletFirebaseConfig.messagingSenderId,
+    appId: envAppId || appletFirebaseConfig.appId,
+    firestoreDatabaseId: envDatabaseId || appletFirebaseConfig.firestoreDatabaseId || undefined,
   };
+}
+
+export function formatVercelEnvVars(cfg: FirebaseWebConfig): string {
+  const lines = [
+    `VITE_FIREBASE_API_KEY=${cfg.apiKey}`,
+    `VITE_FIREBASE_AUTH_DOMAIN=${cfg.authDomain}`,
+    `VITE_FIREBASE_PROJECT_ID=${cfg.projectId}`,
+    `VITE_FIREBASE_STORAGE_BUCKET=${cfg.storageBucket || ''}`,
+    `VITE_FIREBASE_MESSAGING_SENDER_ID=${cfg.messagingSenderId || ''}`,
+    `VITE_FIREBASE_APP_ID=${cfg.appId || ''}`,
+  ];
+  if (cfg.firestoreDatabaseId) {
+    lines.push(`VITE_FIREBASE_DATABASE_ID=${cfg.firestoreDatabaseId}`);
+  }
+  return lines.join('\n');
 }
 
 export let firebaseConfig: FirebaseWebConfig = resolveInitialConfig();
@@ -167,16 +226,56 @@ export function resetToDefaultFirebaseConfig(): void {
 }
 
 /**
+ * Kiểm tra chi tiết kết nối tới máy chủ Cloud Firestore và trả về thông tin chẩn đoán
+ */
+export async function testFirestoreConnectionDetailed(): Promise<FirestoreConnectionDiagnostics> {
+  const projectId = firebaseConfig.projectId || '(chưa cấu hình)';
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+
+  if (!firebaseConfig.apiKey || !firebaseConfig.projectId) {
+    return {
+      ok: false,
+      projectId,
+      databaseId,
+      errorCode: 'missing-config',
+      errorMessage:
+        'Thiếu apiKey hoặc projectId của Firebase. Hãy cấu hình biến môi trường VITE_FIREBASE_* trên Vercel hoặc dán firebaseConfig trong Cài đặt.',
+    };
+  }
+
+  try {
+    await getDocFromServer(doc(db, 'gdqp_meta', 'status'));
+    return { ok: true, projectId, databaseId };
+  } catch (error: unknown) {
+    const code = (error as { code?: string } | null)?.code || '';
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const lower = `${code} ${rawMsg}`.toLowerCase();
+
+    let friendlyMsg = rawMsg;
+    if (lower.includes('permission-denied') || lower.includes('insufficient')) {
+      friendlyMsg = `Firestore Rules trên dự án [${projectId}] đang chặn quyền đọc (permission-denied). Hãy cập nhật và Publish bộ Firestore Rules chuẩn trong Hướng dẫn.`;
+    } else if (lower.includes('not-found') || lower.includes('database') && lower.includes('not found')) {
+      friendlyMsg = `Không tìm thấy Firestore Database "${databaseId}" trên dự án [${projectId}]. Nếu dùng dự án Firebase riêng, hãy xóa biến VITE_FIREBASE_DATABASE_ID (để mặc định "(default)").`;
+    } else if (lower.includes('offline') || lower.includes('unavailable') || lower.includes('network')) {
+      friendlyMsg = `Không thể kết nối tới Cloud Firestore [${projectId} / ${databaseId}] (mất mạng, tường lửa chặn firestore.googleapis.com hoặc sai cấu hình dự án).`;
+    } else if (lower.includes('api-key') || lower.includes('invalid-argument')) {
+      friendlyMsg = `Thông số firebaseConfig (${projectId}) chưa chính xác hoặc API Key bị giới hạn HTTP Referrer.`;
+    }
+
+    return {
+      ok: false,
+      projectId,
+      databaseId,
+      errorCode: code || 'connection-error',
+      errorMessage: friendlyMsg,
+    };
+  }
+}
+
+/**
  * Kiểm tra kết nối trực tiếp tới máy chủ Cloud Firestore khi khởi động ứng dụng
  */
 export async function testFirestoreConnection(): Promise<boolean> {
-  try {
-    await getDocFromServer(doc(db, 'gdqp_meta', 'status'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Không thể kết nối máy chủ Cloud Firestore. Vui lòng kiểm tra cấu hình mạng và Firebase.');
-    }
-    return false;
-  }
+  const res = await testFirestoreConnectionDetailed();
+  return res.ok;
 }

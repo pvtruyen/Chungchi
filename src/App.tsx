@@ -25,12 +25,12 @@ import {
   saveSyncStatus,
 } from './services/storageService';
 import { initAuth } from './services/firebaseAuth';
-import { testFirestoreConnection } from './services/firebaseConfig';
+import { testFirestoreConnectionDetailed, firebaseConfig } from './services/firebaseConfig';
 import { isAdminSessionActive, grantAdminSession } from './services/adminAuthService';
 import {
-  fetchRecordFromCloud,
-  fetchCloudSyncStatus,
-  fetchCertificatesForAdmin,
+  fetchRecordFromCloudWithStatus,
+  fetchCloudSyncStatusDetailed,
+  searchCertificatesByNameOnCloud,
   hasFirestoreWriteQuotaExceeded,
   onFirestoreQuotaStatusChange,
   resetFirestoreWriteQuotaFlag,
@@ -49,6 +49,7 @@ import {
   Users,
   AlertTriangle,
   Clock,
+  RefreshCw,
 } from 'lucide-react';
 
 export default function App() {
@@ -68,6 +69,9 @@ export default function App() {
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
   const [adminActionTarget, setAdminActionTarget] = useState<'data_source' | 'history' | null>(null);
   const [firebaseRefreshTick, setFirebaseRefreshTick] = useState(0);
+  const [cloudConnectionError, setCloudConnectionError] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [isCheckingCloud, setIsCheckingCloud] = useState(false);
   const [isWriteQuotaExhausted, setIsWriteQuotaExhausted] = useState(() =>
     hasFirestoreWriteQuotaExceeded()
   );
@@ -100,15 +104,30 @@ export default function App() {
   const isOfficerAuthorized = isAdminAuthenticated || isLoggedInGoogle;
 
   const refreshCloudMeta = useCallback(async () => {
+    setIsCheckingCloud(true);
     try {
-      await testFirestoreConnection();
-      const cloudMeta = await fetchCloudSyncStatus();
-      if (cloudMeta && cloudMeta.totalRecords >= 0) {
-        setSyncStatus(cloudMeta);
-        saveSyncStatus(cloudMeta);
+      const diag = await testFirestoreConnectionDetailed();
+      const metaRes = await fetchCloudSyncStatusDetailed();
+
+      if (!diag.ok) {
+        setCloudConnectionError(
+          diag.errorMessage ||
+            `Không thể kết nối Cloud Firestore (${diag.projectId} / ${diag.databaseId}).`
+        );
+      } else if (metaRes.error) {
+        setCloudConnectionError(metaRes.error);
+      } else {
+        setCloudConnectionError(null);
+      }
+
+      if (metaRes.status && metaRes.status.totalRecords >= 0) {
+        setSyncStatus(metaRes.status);
+        saveSyncStatus(metaRes.status);
       }
     } catch (err) {
       console.warn('Đang sử dụng bộ nhớ đệm cục bộ:', err);
+    } finally {
+      setIsCheckingCloud(false);
     }
   }, []);
 
@@ -204,15 +223,20 @@ export default function App() {
     setResult(null);
     setMatchingList([]);
     setNotFoundMssv(null);
+    setSearchError(null);
 
     // Firebase Cloud Firestore + High-speed IndexedDB / RAM Index
     let match: CertificateRecord | null = null;
+    let cloudLookupError: string | null = null;
 
     if (looksLikeMssv) {
       try {
-        match = await fetchRecordFromCloud(cleanUpper);
+        const cloudRes = await fetchRecordFromCloudWithStatus(cleanUpper);
+        match = cloudRes.record;
         if (match) {
           cacheRecord(match);
+        } else if (cloudRes.error) {
+          cloudLookupError = cloudRes.error;
         }
       } catch (e) {
         console.warn('Lỗi tìm kiếm Cloud Firestore:', e);
@@ -233,12 +257,15 @@ export default function App() {
     // Name / Partial search in loaded index
     let nameMatches = lookupByMssvOrName(trimmed);
 
-    // If Admin is signed in and searching by name, also inspect cloud list if local index missed
+    // If Admin is signed in and searching by name on a fresh browser (e.g. Vercel), search Cloud pages
     if (nameMatches.length === 0 && !looksLikeMssv && isLoggedInGoogle) {
       try {
-        const cloudSample = await fetchCertificatesForAdmin(200, '');
-        cloudSample.forEach(cacheRecord);
+        const cloudMatches = await searchCertificatesByNameOnCloud(trimmed, 20);
+        cloudMatches.forEach(cacheRecord);
         nameMatches = lookupByMssvOrName(trimmed);
+        if (nameMatches.length === 0 && cloudMatches.length > 0) {
+          nameMatches = cloudMatches;
+        }
       } catch {
         // ignore
       }
@@ -252,6 +279,9 @@ export default function App() {
       setMatchingList(nameMatches);
       setNotFoundMssv(null);
     } else {
+      if (cloudLookupError) {
+        setSearchError(cloudLookupError);
+      }
       setResult(null);
       setNotFoundMssv(trimmed);
       recordSearchEventToServer(null, cleanUpper).catch(console.warn);
@@ -391,6 +421,41 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12 space-y-8">
+        {cloudConnectionError && (
+          <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 text-xs text-rose-950 shadow-xs space-y-2">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-bold text-rose-900">
+                    Cảnh báo kết nối Firebase Cloud ({firebaseConfig.projectId} /{' '}
+                    {firebaseConfig.firestoreDatabaseId || '(default)'}):
+                  </div>
+                  <p className="text-rose-800 leading-relaxed">{cloudConnectionError}</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 pl-6 sm:pl-0">
+                <button
+                  type="button"
+                  onClick={() => refreshCloudMeta()}
+                  disabled={isCheckingCloud}
+                  className="inline-flex items-center gap-1 bg-white hover:bg-rose-100 text-rose-900 font-bold px-3 py-1.5 rounded-xl border border-rose-300 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isCheckingCloud ? 'animate-spin' : ''}`} />
+                  <span>Thử kết nối lại</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openModalWithTab('firebase_config')}
+                  className="inline-flex items-center gap-1 bg-[#004B8D] hover:bg-[#00529C] text-white font-bold px-3 py-1.5 rounded-xl cursor-pointer"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Cài đặt Firebase</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {/* State 1A: Multiple Matches Found by Name */}
         {hasSearched && !result && matchingList.length > 0 && (
           <div className="bg-white rounded-2xl border border-blue-200 shadow-md overflow-hidden animate-in fade-in duration-200">
@@ -437,7 +502,18 @@ export default function App() {
 
         {/* State 2: Search Result Not Found */}
         {hasSearched && !result && matchingList.length === 0 && notFoundMssv && (
-          <div className="animate-in fade-in slide-in-from-bottom-4 duration-300">
+          <div className="space-y-4 animate-in fade-in slide-in-from-bottom-4 duration-300">
+            {searchError && (
+              <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 text-xs text-amber-950 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong className="font-bold block mb-0.5">
+                    Không truy vấn được Cloud Firestore khi tìm "{notFoundMssv}":
+                  </strong>
+                  <span>{searchError}</span>
+                </div>
+              </div>
+            )}
             <NotFoundState
               searchedMssv={notFoundMssv}
               onRetry={() => handleSearch(notFoundMssv)}

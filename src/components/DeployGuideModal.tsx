@@ -248,6 +248,9 @@ git push -u origin main`;
                     <strong>Tên miền được phép đăng nhập (Authorized domains):</strong> Trong{' '}
                     <strong>Authentication &rarr; Settings &rarr; Authorized domains</strong>, bấm <strong>Add domain</strong> và thêm tên miền Vercel / GitHub Pages của bạn (VD: <code>gdqp-ctu.vercel.app</code>).
                   </li>
+                  <li>
+                    <strong>Không đặt nhầm <code>VITE_FIREBASE_DATABASE_ID</code> khi dùng dự án riêng:</strong> Nếu dự án Firebase riêng của bạn dùng database mặc định <code>(default)</code>, hãy <strong>bỏ trống / xóa</strong> biến <code>VITE_FIREBASE_DATABASE_ID</code> trên Vercel và bấm <strong>Redeploy</strong>.
+                  </li>
                 </ol>
               </div>
 
@@ -298,11 +301,18 @@ git push -u origin main`;
             <div className="space-y-5">
               <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start space-x-3 text-amber-950 text-xs leading-relaxed">
                 <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  <strong className="font-bold text-amber-900 block mb-1">
-                    Hướng dẫn đẩy mã nguồn lên GitHub &amp; Deploy lên Vercel miễn phí:
+                <div className="space-y-1.5">
+                  <strong className="font-bold text-amber-900 block">
+                    Khắc phục lỗi Deploy Vercel không nhận dữ liệu Firebase Cloud:
                   </strong>
-                  Mã nguồn là ứng dụng Web tĩnh (Vite + React + Firebase Modular SDK), triển khai cực nhanh trên Vercel hoặc GitHub Pages mà không cần server backend riêng.
+                  <ul className="list-disc pl-4 space-y-1">
+                    <li>
+                      <strong>Cách 1 (Dùng đúng kho dữ liệu hiện tại):</strong> Tải gói mã nguồn bên dưới (đã kèm sẵn <code>firebase-applet-config.json</code> và <code>vercel.json</code>), đẩy toàn bộ lên GitHub rồi import vào Vercel (nhớ thêm domain <code>*.vercel.app</code> vào Firebase Console &rarr; Authentication &rarr; Authorized domains nếu muốn đăng nhập Admin).
+                    </li>
+                    <li>
+                      <strong>Cách 2 (Dùng dự án Firebase riêng):</strong> Vào <em>Cài đặt Kết nối (Admin) &rarr; 1. Cài đặt Firebase</em>, bấm <strong>Sao chép biến môi trường Vercel (.env)</strong>, dán vào <strong>Vercel &rarr; Project Settings &rarr; Environment Variables</strong> rồi bấm <strong>Redeploy</strong> (lưu ý xóa <code>VITE_FIREBASE_DATABASE_ID</code> nếu dùng database <code>(default)</code>).
+                    </li>
+                  </ul>
                 </div>
               </div>
 

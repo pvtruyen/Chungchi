@@ -20,6 +20,7 @@ import {
 import {
   db,
   auth,
+  firebaseConfig,
   getCurrentDbQuotaKey,
   resetFirestoreWriteStream,
 } from './firebaseConfig';
@@ -203,25 +204,112 @@ function normalizeRecordForFirestore(record: CertificateRecord): Record<string, 
   };
 }
 
+export function formatFirestoreReadErrorVi(error: unknown): string {
+  const code = ((error as { code?: string } | null)?.code || '').toLowerCase();
+  const rawMsg = error instanceof Error ? error.message : String(error);
+  const lower = `${code} ${rawMsg}`.toLowerCase();
+  const projectId = firebaseConfig.projectId || '(chưa rõ)';
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+
+  if (lower.includes('permission-denied') || lower.includes('insufficient')) {
+    return `Firestore Rules trên dự án [${projectId}] đang chặn quyền truy cập (permission-denied). Hãy kiểm tra và Publish lại bộ Firestore Rules chuẩn trong Hướng dẫn.`;
+  }
+  if (lower.includes('not-found') || (lower.includes('database') && lower.includes('not found'))) {
+    return `Không tìm thấy Firestore Database "${databaseId}" trên dự án [${projectId}]. Nếu dùng dự án Firebase riêng trên Vercel, hãy xóa biến VITE_FIREBASE_DATABASE_ID để dùng "(default)".`;
+  }
+  if (lower.includes('offline') || lower.includes('unavailable') || lower.includes('failed-precondition')) {
+    return `Không thể kết nối tới Cloud Firestore [${projectId} / ${databaseId}]. Kiểm tra kết nối mạng, API Key hoặc cấu hình biến môi trường trên Vercel.`;
+  }
+  if (lower.includes('invalid-argument') || lower.includes('api-key')) {
+    return `Cấu hình Firebase [${projectId}] chưa hợp lệ hoặc API Key bị giới hạn tên miền (HTTP Referrers).`;
+  }
+  return rawMsg;
+}
+
+/**
+ * Tra cứu 1 chứng chỉ từ Cloud Firestore theo MSSV kèm thông tin chẩn đoán lỗi kết nối
+ */
+export async function fetchRecordFromCloudWithStatus(
+  mssv: string
+): Promise<{ record: CertificateRecord | null; error?: string }> {
+  if (!mssv) return { record: null };
+  const rawUpper = mssv.trim().toUpperCase();
+  const cleanMssv = rawUpper.replace(/[^A-Z0-9_-]/g, '');
+  if (!cleanMssv) return { record: null };
+
+  try {
+    const snap = await getDoc(doc(db, COLLECTION_CERTIFICATES, cleanMssv));
+    if (snap.exists()) {
+      return { record: snap.data() as CertificateRecord };
+    }
+    if (rawUpper && rawUpper !== cleanMssv && !rawUpper.includes('/')) {
+      const altSnap = await getDoc(doc(db, COLLECTION_CERTIFICATES, rawUpper));
+      if (altSnap.exists()) {
+        return { record: altSnap.data() as CertificateRecord };
+      }
+    }
+    return { record: null };
+  } catch (error) {
+    console.warn(`Lỗi truy vấn Firestore cho MSSV ${cleanMssv}:`, error);
+    return { record: null, error: formatFirestoreReadErrorVi(error) };
+  }
+}
+
 /**
  * Tra cứu 1 chứng chỉ từ Cloud Firestore theo MSSV (Khách / Sinh viên dùng công khai)
  */
 export async function fetchRecordFromCloud(mssv: string): Promise<CertificateRecord | null> {
-  if (!mssv) return null;
-  const cleanMssv = mssv.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
-  if (!cleanMssv) return null;
+  const res = await fetchRecordFromCloudWithStatus(mssv);
+  return res.record;
+}
 
+/**
+ * Đọc siêu dữ liệu đồng bộ từ Cloud Firestore kèm chẩn đoán lỗi (phục vụ kiểm tra kết nối Vercel/Web)
+ */
+export async function fetchCloudSyncStatusDetailed(): Promise<{
+  status: SyncStatus | null;
+  error?: string;
+}> {
   try {
-    const docRef = doc(db, COLLECTION_CERTIFICATES, cleanMssv);
+    const docRef = doc(db, COLLECTION_META, DOC_STATUS);
     const snap = await getDoc(docRef);
-
     if (snap.exists()) {
-      return snap.data() as CertificateRecord;
+      const raw = snap.data() as Partial<SyncStatus> & { source?: string };
+      return {
+        status: {
+          source: raw.source === 'demo_data' ? 'demo_data' : 'local_excel',
+          totalRecords: Number(raw.totalRecords || 0),
+          lastUpdated: String(raw.lastUpdated || new Date().toLocaleDateString('vi-VN')),
+          fileCount: Number(raw.fileCount || 0),
+          fileNames: Array.isArray(raw.fileNames) ? raw.fileNames : [],
+        },
+      };
     }
-    return null;
+
+    // Nếu gdqp_meta/status chưa tồn tại nhưng Cán bộ đã đăng nhập, thử đếm thực tế trên collection
+    if (auth.currentUser) {
+      try {
+        const cloudCount = await countCertificatesOnCloud();
+        if (cloudCount > 0) {
+          return {
+            status: {
+              source: 'local_excel',
+              totalRecords: cloudCount,
+              lastUpdated: new Date().toLocaleDateString('vi-VN'),
+              fileCount: 0,
+              fileNames: [],
+            },
+          };
+        }
+      } catch {
+        // ignore fallback count failure
+      }
+    }
+
+    return { status: null };
   } catch (error) {
-    console.warn(`Lỗi truy vấn Firestore cho MSSV ${cleanMssv}:`, error);
-    return null;
+    console.warn('Lỗi đọc siêu dữ liệu từ Firestore:', error);
+    return { status: null, error: formatFirestoreReadErrorVi(error) };
   }
 }
 
@@ -229,24 +317,8 @@ export async function fetchRecordFromCloud(mssv: string): Promise<CertificateRec
  * Đọc siêu dữ liệu đồng bộ từ Cloud Firestore
  */
 export async function fetchCloudSyncStatus(): Promise<SyncStatus | null> {
-  try {
-    const docRef = doc(db, COLLECTION_META, DOC_STATUS);
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
-      const raw = snap.data() as Partial<SyncStatus> & { source?: string };
-      return {
-        source: raw.source === 'demo_data' ? 'demo_data' : 'local_excel',
-        totalRecords: Number(raw.totalRecords || 0),
-        lastUpdated: String(raw.lastUpdated || new Date().toLocaleDateString('vi-VN')),
-        fileCount: Number(raw.fileCount || 0),
-        fileNames: Array.isArray(raw.fileNames) ? raw.fileNames : [],
-      };
-    }
-    return null;
-  } catch (error) {
-    console.warn('Lỗi đọc siêu dữ liệu từ Firestore:', error);
-    return null;
-  }
+  const res = await fetchCloudSyncStatusDetailed();
+  return res.status;
 }
 
 /**
@@ -329,6 +401,68 @@ export async function fetchCertificatesForAdmin(
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, COLLECTION_CERTIFICATES);
   }
+}
+
+/**
+ * Tìm kiếm theo Họ tên trực tiếp trên Cloud (phân trang khi Cán bộ Admin đã đăng nhập)
+ */
+export async function searchCertificatesByNameOnCloud(
+  nameQuery: string,
+  maxMatches: number = 20
+): Promise<CertificateRecord[]> {
+  if (!auth.currentUser || !nameQuery.trim()) return [];
+  const norm = (s: string) =>
+    String(s || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'D')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const target = norm(nameQuery);
+  if (!target) return [];
+
+  const matches: CertificateRecord[] = [];
+  let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+  const PAGE_SIZE = 1500;
+  let pages = 0;
+
+  while (pages < 10 && matches.length < maxMatches) {
+    const q: Query<DocumentData> = lastDoc
+      ? query(
+          collection(db, COLLECTION_CERTIFICATES),
+          where('mssv', '>=', ''),
+          where('mssv', '<=', '\uf8ff'),
+          orderBy('mssv'),
+          startAfter(lastDoc),
+          limit(PAGE_SIZE)
+        )
+      : query(
+          collection(db, COLLECTION_CERTIFICATES),
+          where('mssv', '>=', ''),
+          where('mssv', '<=', '\uf8ff'),
+          orderBy('mssv'),
+          limit(PAGE_SIZE)
+        );
+    const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+    if (snap.empty) break;
+
+    for (const d of snap.docs) {
+      const rec = d.data() as CertificateRecord;
+      if (norm(rec.hoVaTen || '').includes(target) || norm(rec.mssv || '').includes(target)) {
+        matches.push(rec);
+        if (matches.length >= maxMatches) break;
+      }
+    }
+
+    lastDoc = snap.docs[snap.docs.length - 1];
+    pages++;
+    if (snap.docs.length < PAGE_SIZE) break;
+  }
+
+  return matches;
 }
 
 /**

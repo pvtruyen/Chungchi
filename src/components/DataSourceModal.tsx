@@ -20,9 +20,16 @@ import {
   RotateCcw,
   ScanSearch,
   Copy,
+  Check,
+  Activity,
 } from 'lucide-react';
 import { SyncStatus, CertificateRecord } from '../types/certificate';
-import { googleSignInAdmin, logoutGoogle, auth } from '../services/firebaseAuth';
+import {
+  googleSignInAdmin,
+  logoutGoogle,
+  auth,
+  formatFirebaseAuthErrorVi,
+} from '../services/firebaseAuth';
 import { parseExcelFile } from '../services/excelParser';
 import {
   appendRecords,
@@ -58,7 +65,9 @@ import {
   saveAndReconnectFirebase,
   resetToDefaultFirebaseConfig,
   isUsingCustomFirebaseConfig,
-  testFirestoreConnection,
+  testFirestoreConnectionDetailed,
+  formatVercelEnvVars,
+  FirestoreConnectionDiagnostics,
 } from '../services/firebaseConfig';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -121,10 +130,26 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   const [selectedDeleteDocIds, setSelectedDeleteDocIds] = useState<Set<string>>(new Set());
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState>(null);
   const [isProcessingDelete, setIsProcessingDelete] = useState(false);
+  const [cloudDiagnostics, setCloudDiagnostics] = useState<FirestoreConnectionDiagnostics | null>(
+    null
+  );
+  const [isRunningDiagnostics, setIsRunningDiagnostics] = useState(false);
+  const [copiedVercelEnv, setCopiedVercelEnv] = useState(false);
   const [isQuotaExhausted, setIsQuotaExhausted] = useState<boolean>(() =>
     hasFirestoreWriteQuotaExceeded()
   );
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const runCloudDiagnostics = async () => {
+    setIsRunningDiagnostics(true);
+    try {
+      const diag = await testFirestoreConnectionDetailed();
+      setCloudDiagnostics(diag);
+      return diag;
+    } finally {
+      setIsRunningDiagnostics(false);
+    }
+  };
 
   const isFirebaseAuthenticated = isLoggedInGoogle || Boolean(auth.currentUser);
   const activeAuthEmail = userEmail || auth.currentUser?.email || null;
@@ -197,6 +222,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
       setIsQuotaExhausted(hasFirestoreWriteQuotaExceeded());
       setErrorMsg(null);
       setSuccessMsg(null);
+      runCloudDiagnostics();
     }
   }, [isOpen, initialTab]);
 
@@ -231,7 +257,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
         throw new Error('Cấu hình Firebase không hợp lệ.');
       }
       resetFirestoreWriteQuotaFlag();
-      await testFirestoreConnection();
+      const diag = await runCloudDiagnostics();
       onFirebaseConfigChanged?.();
       const current = getSyncStatus();
       saveSyncStatus({
@@ -240,9 +266,16 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
         lastUpdated: new Date().toLocaleString('vi-VN'),
       });
       onDataUpdated();
-      setSuccessMsg(
-        `Đã bóc tách và kết nối thành công tới dự án Firebase [${parsed.projectId}]! Cấu hình đã được lưu tự động.`
-      );
+      if (!diag.ok) {
+        setErrorMsg(
+          diag.errorMessage ||
+            `Đã lưu cấu hình [${parsed.projectId}] nhưng chưa đọc được Firestore.`
+        );
+      } else {
+        setSuccessMsg(
+          `Đã bóc tách và kết nối thành công tới dự án Firebase [${parsed.projectId}] (Database: ${diag.databaseId})!`
+        );
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Lỗi kết nối Firebase mới';
       setErrorMsg(msg);
@@ -256,11 +289,19 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
     setSuccessMsg(null);
     resetToDefaultFirebaseConfig();
     setIsQuotaExhausted(hasFirestoreWriteQuotaExceeded());
-    await testFirestoreConnection();
+    await runCloudDiagnostics();
     onFirebaseConfigChanged?.();
     onDataUpdated();
     setFirebaseSnippetInput('');
     setSuccessMsg('Đã khôi phục kết nối về cơ sở dữ liệu Firebase mặc định của ứng dụng.');
+  };
+
+  const handleCopyVercelEnv = () => {
+    const targetCfg = parsedFirebasePreview || firebaseConfig;
+    const text = formatVercelEnvVars(targetCfg);
+    navigator.clipboard.writeText(text);
+    setCopiedVercelEnv(true);
+    setTimeout(() => setCopiedVercelEnv(false), 2500);
   };
 
   const handleLockAdminSession = () => {
@@ -299,8 +340,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
       onLoginSuccess(res.user.email || 'Cán bộ Quản trị', '');
       setSuccessMsg(`Đã xác thực Firebase Admin thành công: ${res.user.email}`);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Lỗi đăng nhập Google Firebase';
-      setErrorMsg(`Đăng nhập thất bại: ${msg}`);
+      setErrorMsg(`Đăng nhập thất bại: ${formatFirebaseAuthErrorVi(err)}`);
     }
   };
 
@@ -929,29 +969,70 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
             {/* TAB 1: NO-CODE FIREBASE SETTINGS */}
             {activeTab === 'firebase_config' && (
               <div className="space-y-4">
-                <div className="p-4 rounded-2xl bg-emerald-50/80 border border-emerald-200 text-xs text-emerald-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <div className="font-bold text-emerald-900 flex items-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <span>
-                        {isCustomFirebaseActive
-                          ? 'Đang kết nối bằng cấu hình Firebase tùy chỉnh của bạn'
-                          : 'Đã tự động kết nối sẵn Firebase Cloud của hệ thống'}
-                      </span>
+                <div
+                  className={`p-4 rounded-2xl border text-xs space-y-2 ${
+                    cloudDiagnostics && !cloudDiagnostics.ok
+                      ? 'bg-rose-50/90 border-rose-200 text-rose-950'
+                      : 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold flex items-center gap-1.5">
+                        {cloudDiagnostics && !cloudDiagnostics.ok ? (
+                          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        )}
+                        <span>
+                          {cloudDiagnostics && !cloudDiagnostics.ok
+                            ? 'Lỗi kết nối Cloud Firestore hiện tại'
+                            : isCustomFirebaseActive
+                              ? 'Đang kết nối bằng cấu hình Firebase tùy chỉnh của bạn'
+                              : 'Đã tự động kết nối sẵn Firebase Cloud của hệ thống'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] mt-1 font-mono flex flex-wrap gap-x-4 gap-y-0.5">
+                        <span>
+                          Project ID: <strong>{firebaseConfig.projectId || '(chưa có)'}</strong>
+                        </span>
+                        <span>
+                          Database ID:{' '}
+                          <strong>{firebaseConfig.firestoreDatabaseId || '(default)'}</strong>
+                        </span>
+                      </div>
                     </div>
-                    <div className="text-[11px] text-emerald-800 mt-0.5 font-mono">
-                      Project ID: <strong>{firebaseConfig.projectId}</strong>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => runCloudDiagnostics()}
+                        disabled={isRunningDiagnostics}
+                        className="inline-flex items-center gap-1 text-xs font-bold text-[#004B8D] bg-white hover:bg-blue-50 px-3 py-1.5 rounded-xl border border-blue-200 cursor-pointer disabled:opacity-50"
+                      >
+                        <Activity
+                          className={`w-3.5 h-3.5 ${isRunningDiagnostics ? 'animate-pulse' : ''}`}
+                        />
+                        <span>{isRunningDiagnostics ? 'Đang kiểm tra...' : 'Kiểm tra kết nối'}</span>
+                      </button>
+
+                      {isCustomFirebaseActive && (
+                        <button
+                          type="button"
+                          onClick={handleResetDefaultFirebase}
+                          className="inline-flex items-center gap-1 text-xs font-bold text-[#004B8D] bg-white hover:bg-blue-50 px-3 py-1.5 rounded-xl border border-blue-200 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Khôi phục mặc định</span>
+                        </button>
+                      )}
                     </div>
                   </div>
-                  {isCustomFirebaseActive && (
-                    <button
-                      type="button"
-                      onClick={handleResetDefaultFirebase}
-                      className="inline-flex items-center gap-1 text-xs font-bold text-[#004B8D] bg-white hover:bg-blue-50 px-3 py-1.5 rounded-xl border border-blue-200 cursor-pointer shrink-0"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Khôi phục mặc định</span>
-                    </button>
+
+                  {cloudDiagnostics && !cloudDiagnostics.ok && cloudDiagnostics.errorMessage && (
+                    <div className="p-2.5 rounded-xl bg-white/80 border border-rose-200 text-rose-800 text-[11px] leading-relaxed">
+                      <strong>Chi tiết lỗi:</strong> {cloudDiagnostics.errorMessage}
+                    </div>
                   )}
                 </div>
 
@@ -989,7 +1070,12 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                           <div>projectId: <strong>{parsedFirebasePreview.projectId}</strong></div>
                           <div>authDomain: <strong>{parsedFirebasePreview.authDomain}</strong></div>
                           <div>apiKey: <strong>{parsedFirebasePreview.apiKey.slice(0, 10)}...</strong></div>
-                          <div>appId: <strong>{parsedFirebasePreview.appId || '(tự động)'}</strong></div>
+                          <div>
+                            databaseId:{' '}
+                            <strong>
+                              {parsedFirebasePreview.firestoreDatabaseId || '(default)'}
+                            </strong>
+                          </div>
                         </div>
                       </div>
                     ) : (
@@ -1003,11 +1089,35 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                     type="button"
                     onClick={handleSaveFirebaseSnippet}
                     disabled={isTestingFirebase || !parsedFirebasePreview}
-                    className="flex-1 flex items-center justify-center gap-2 bg-[#004B8D] hover:bg-[#00529C] text-white font-bold py-3 px-4 rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                    className="flex-1 min-w-[180px] flex items-center justify-center gap-2 bg-[#004B8D] hover:bg-[#00529C] text-white font-bold py-3 px-4 rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50"
                   >
                     <CheckCircle2 className="w-4 h-4" />
                     <span>{isTestingFirebase ? 'Đang kết nối...' : 'Kết nối & Lưu'}</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyVercelEnv}
+                    className="flex items-center justify-center gap-2 bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold py-3 px-4 rounded-xl shadow-sm transition-all cursor-pointer text-xs"
+                  >
+                    {copiedVercelEnv ? (
+                      <Check className="w-4 h-4 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-4 h-4" />
+                    )}
+                    <span>
+                      {copiedVercelEnv
+                        ? 'Đã chép biến môi trường!'
+                        : 'Sao chép biến môi trường Vercel (.env)'}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-amber-50/80 border border-amber-200 text-[11px] text-amber-950 leading-relaxed">
+                  <strong>Lưu ý khi Deploy lên Vercel:</strong> Thông số dán ở đây được lưu trong{' '}
+                  <code>localStorage</code> của trình duyệt hiện tại. Khi đẩy web lên Vercel, để mọi máy khác tự nhận đúng Firebase Cloud ngay khi mở trang, hãy bấm{' '}
+                  <strong>"Sao chép biến môi trường Vercel (.env)"</strong> rồi dán vào{' '}
+                  <strong>Vercel &rarr; Settings &rarr; Environment Variables</strong> và chọn{' '}
+                  <strong>Redeploy</strong> (hoặc đẩy thẳng tệp <code>firebase-applet-config.json</code> lên GitHub nếu dùng Firebase mặc định).
                 </div>
               </div>
             )}

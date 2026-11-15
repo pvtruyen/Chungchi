@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Lock, KeyRound, Eye, EyeOff, AlertCircle, X, Mail, ShieldCheck, LogIn } from 'lucide-react';
 import { verifyAdminPassword, grantAdminSession, DEFAULT_ADMIN_PASSWORD } from '../services/adminAuthService';
-import { googleSignInAdmin, emailSignInAdmin } from '../services/firebaseAuth';
+import { googleSignInAdmin, emailSignInAdmin, formatFirebaseAuthErrorVi } from '../services/firebaseAuth';
 
 interface AdminPasswordModalProps {
   isOpen: boolean;
@@ -41,8 +41,7 @@ export const AdminPasswordModal: React.FC<AdminPasswordModalProps> = ({
       grantAdminSession();
       onSuccess();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Lỗi đăng nhập Google Firebase';
-      setErrorMsg(`Đăng nhập Google thất bại: ${msg}`);
+      setErrorMsg(`Đăng nhập Google thất bại: ${formatFirebaseAuthErrorVi(err)}`);
     } finally {
       setIsLoading(false);
     }
@@ -63,8 +62,7 @@ export const AdminPasswordModal: React.FC<AdminPasswordModalProps> = ({
       setEmailPwd('');
       onSuccess();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Sai thông tin đăng nhập';
-      setErrorMsg(`Đăng nhập thất bại: ${msg}`);
+      setErrorMsg(`Đăng nhập thất bại: ${formatFirebaseAuthErrorVi(err)}`);
     } finally {
       setIsLoading(false);
     }
