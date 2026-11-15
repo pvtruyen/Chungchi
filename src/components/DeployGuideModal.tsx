@@ -63,19 +63,7 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin() && isValidId(metaId);
     }
 
-    // 3. Lịch sử tra cứu: Khách được tạo log tra cứu;
-    // Cán bộ dùng mã PIN quản trị (không cần đăng nhập Firebase Admin) được xem lịch sử và cập nhật Đã phát bằng;
-    // Xóa log lịch sử vẫn yêu cầu tài khoản Firebase Admin.
-    match /gdqp_search_history/{historyId} {
-      allow get: if isValidId(historyId);
-      allow list: if resource.data.mssv >= '';
-      allow create: if isValidId(historyId) && request.resource.data.daPhat == false;
-      allow update: if isValidId(historyId)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['daPhat', 'ngayPhat']);
-      allow delete: if isAdmin() && isValidId(historyId);
-    }
-
-    // 4. Danh sách tài khoản Cán bộ Quản trị
+    // 3. Danh sách tài khoản Cán bộ Quản trị
     match /admins/{uid} {
       allow get: if isSignedIn() && request.auth.uid == uid;
       allow list: if false;

@@ -39,36 +39,6 @@
       },
       "required": ["source", "totalRecords", "lastUpdated", "fileCount", "fileNames"]
     },
-    "SearchHistoryRecord": {
-      "title": "SearchHistoryRecord",
-      "description": "Lịch sử sinh viên tra cứu chứng chỉ phục vụ cán bộ cấp phát theo dõi",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string", "maxLength": 128 },
-        "mssv": { "type": "string", "maxLength": 64 },
-        "hoVaTen": { "type": "string", "maxLength": 150 },
-        "stt": { "type": "string", "maxLength": 32 },
-        "ngayCap": { "type": "string", "maxLength": 60 },
-        "soHieuChungChi": { "type": "string", "maxLength": 100 },
-        "soVaoSoGoc": { "type": "string", "maxLength": 100 },
-        "tenChungChi": { "type": "string", "maxLength": 200 },
-        "donViCap": { "type": "string", "maxLength": 200 },
-        "khoaHoc": { "type": "string", "maxLength": 100 },
-        "nganhDaoTao": { "type": "string", "maxLength": 150 },
-        "ngaySinh": { "type": "string", "maxLength": 50 },
-        "noiSinh": { "type": "string", "maxLength": 150 },
-        "gioiTinh": { "type": "string", "maxLength": 30 },
-        "danToc": { "type": "string", "maxLength": 50 },
-        "xepLoai": { "type": "string", "maxLength": 60 },
-        "fileName": { "type": "string", "maxLength": 255 },
-        "timestamp": { "type": "string", "maxLength": 64 },
-        "timeFormatted": { "type": "string", "maxLength": 64 },
-        "daPhat": { "type": "boolean" },
-        "ngayPhat": { "type": "string", "maxLength": 64 },
-        "status": { "type": "string", "enum": ["found", "not_found"] }
-      },
-      "required": ["id", "mssv", "hoVaTen", "timestamp", "daPhat", "status"]
-    },
     "AdminUser": {
       "title": "AdminUser",
       "description": "Danh sách cán bộ quản trị được phép ghi/xóa chứng chỉ trên Firestore",
@@ -90,10 +60,6 @@
     "/gdqp_meta/{metaId}": {
       "schema": "SyncMeta",
       "description": "Trạng thái cấu hình nguồn dữ liệu đám mây"
-    },
-    "/gdqp_search_history/{historyId}": {
-      "schema": "SearchHistoryRecord",
-      "description": "Lịch sử tra cứu cấp phát chứng chỉ"
     },
     "/admins/{uid}": {
       "schema": "AdminUser",

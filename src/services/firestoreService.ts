@@ -2,7 +2,6 @@ import {
   doc,
   getDoc,
   setDoc,
-  updateDoc,
   deleteDoc,
   writeBatch,
   collection,
@@ -13,7 +12,6 @@ import {
   where,
   orderBy,
   startAfter,
-  onSnapshot,
   Query,
   QuerySnapshot,
   QueryDocumentSnapshot,
@@ -25,14 +23,12 @@ import {
   getCurrentDbQuotaKey,
   resetFirestoreWriteStream,
 } from './firebaseConfig';
-import { CertificateRecord, SyncStatus, DataSourceType, SearchHistoryItem } from '../types/certificate';
+import { CertificateRecord, SyncStatus, DataSourceType } from '../types/certificate';
 import { INITIAL_DEMO_RECORDS } from './mockData';
 
 const COLLECTION_CERTIFICATES = 'gdqp_certificates';
 const COLLECTION_META = 'gdqp_meta';
-const COLLECTION_HISTORY = 'gdqp_search_history';
 const DOC_STATUS = 'status';
-const LOCAL_HISTORY_STORAGE_KEY = 'gdqp_local_search_history_v1';
 
 export const FIRESTORE_QUOTA_CONSOLE_URL =
   'https://console.firebase.google.com/project/gen-lang-client-0366484892/firestore/databases/ai-studio-tracuchngchgdqpa-66e93f04-989f-486c-ac2f-e76374fe18b0/data?openUpgradeDialog=true';
@@ -125,72 +121,6 @@ async function runWriteWithQuotaGuard<T>(
     if (timeoutHandle !== undefined) {
       clearTimeout(timeoutHandle);
     }
-  }
-}
-
-export function getLocalSearchHistory(): SearchHistoryItem[] {
-  try {
-    const raw = localStorage.getItem(LOCAL_HISTORY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SearchHistoryItem[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalSearchHistoryItem(item: SearchHistoryItem): void {
-  try {
-    const current = getLocalSearchHistory().filter((x) => x.id !== item.id);
-    const updated = [item, ...current].slice(0, 200);
-    localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(updated));
-  } catch {
-    // ignore storage quota
-  }
-}
-
-export function clearLocalSearchHistory(): void {
-  try {
-    localStorage.removeItem(LOCAL_HISTORY_STORAGE_KEY);
-  } catch {
-    // ignore
-  }
-}
-
-function updateLocalSearchHistoryDaPhat(
-  historyId: string,
-  daPhat: boolean,
-  ngayPhat?: string | null
-): void {
-  try {
-    const current = getLocalSearchHistory();
-    let changed = false;
-    const updated = current.map((item) => {
-      if (item.id === historyId) {
-        changed = true;
-        return {
-          ...item,
-          daPhat,
-          ngayPhat: ngayPhat || undefined,
-        };
-      }
-      return item;
-    });
-    if (changed) {
-      localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(updated));
-    }
-  } catch {
-    // ignore
-  }
-}
-
-function removeLocalSearchHistoryItem(historyId: string): void {
-  try {
-    const current = getLocalSearchHistory();
-    const updated = current.filter((item) => item.id !== historyId);
-    localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(updated));
-  } catch {
-    // ignore
   }
 }
 
@@ -1395,209 +1325,4 @@ export async function seedCloudIfEmpty(): Promise<boolean> {
   }
 }
 
-/**
- * Ghi nhận lượt tra cứu sinh viên vào bộ nhớ trình duyệt + đồng bộ Firestore khi còn hạn mức ghi
- */
-export async function recordSearchEvent(
-  record: CertificateRecord | null,
-  searchedMssv: string
-): Promise<void> {
-  const cleanMssv = searchedMssv.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '') || 'UNKNOWN';
-  const now = new Date();
-  const id = `hist_${Date.now()}_${cleanMssv}`.slice(0, 128);
 
-  const timeFormatted =
-    now.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) +
-    ' - ' +
-    now.toLocaleDateString('vi-VN');
-
-  const historyItem: SearchHistoryItem = record
-    ? {
-        id,
-        mssv: String(record.mssv || cleanMssv).slice(0, 64),
-        hoVaTen: String(record.hoVaTen || '').slice(0, 150),
-        stt: record.stt ?? '',
-        ngayCap: String(record.ngayCap || '').slice(0, 60),
-        soHieuChungChi: String(record.soHieuChungChi || '').slice(0, 100),
-        soVaoSoGoc: String(record.soVaoSoGoc || '').slice(0, 100),
-        tenChungChi: String(record.tenChungChi || '').slice(0, 200),
-        donViCap: String(record.donViCap || '').slice(0, 200),
-        khoaHoc: String(record.khoaHoc || '').slice(0, 100),
-        nganhDaoTao: String(record.nganhDaoTao || '').slice(0, 150),
-        ngaySinh: String(record.ngaySinh || '').slice(0, 50),
-        noiSinh: String(record.noiSinh || '').slice(0, 150),
-        gioiTinh: String(record.gioiTinh || '').slice(0, 30),
-        danToc: String(record.danToc || '').slice(0, 50),
-        xepLoai: String(record.xepLoai || '').slice(0, 60),
-        fileName: String(record.fileName || '').slice(0, 255),
-        timestamp: now.toISOString(),
-        timeFormatted,
-        daPhat: false,
-        status: 'found',
-      }
-    : {
-        id,
-        mssv: cleanMssv.slice(0, 64),
-        hoVaTen: 'Không tìm thấy hồ sơ',
-        stt: '-',
-        ngayCap: '-',
-        soHieuChungChi: '-',
-        soVaoSoGoc: '-',
-        timestamp: now.toISOString(),
-        timeFormatted,
-        daPhat: false,
-        status: 'not_found',
-      };
-
-  // Luôn lưu cục bộ để đảm bảo tra cứu lịch sử tức thì mà không phụ thuộc hạn mức ghi Cloud
-  saveLocalSearchHistoryItem(historyItem);
-
-  // Đồng bộ lên Cloud Firestore nếu còn hạn mức ghi để Cán bộ phát bằng xem được mọi lúc bằng mã PIN
-  const shouldSyncHistoryToCloud = !hasFirestoreWriteQuotaExceeded();
-
-  if (!shouldSyncHistoryToCloud) {
-    return;
-  }
-
-  try {
-    await runWriteWithQuotaGuard(
-      () => setDoc(doc(db, COLLECTION_HISTORY, id), historyItem),
-      5000
-    );
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      console.warn('Đã đạt giới hạn ghi Firestore trong ngày; lịch sử tra cứu tiếp tục được lưu cục bộ.');
-      return;
-    }
-    console.warn('Lỗi lưu lịch sử tra cứu lên Firestore:', err);
-  }
-}
-
-/**
- * Lắng nghe lịch sử tra cứu trực tiếp theo thời gian thực (Dành cho Cán bộ phát bằng)
- */
-export function subscribeSearchHistory(
-  callback: (items: SearchHistoryItem[]) => void,
-  limitCount: number = 80,
-  onError?: (err: Error) => void
-): () => void {
-  try {
-    const q = query(
-      collection(db, COLLECTION_HISTORY),
-      where('mssv', '>=', ''),
-      where('mssv', '<=', '\uf8ff'),
-      orderBy('mssv'),
-      limit(limitCount)
-    );
-
-    // Note: Sắp xếp thời gian mới nhất ở phía client để tránh lỗi thiếu composite index trên Firestore
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const items: SearchHistoryItem[] = [];
-        snapshot.forEach((docSnap) => {
-          items.push(docSnap.data() as SearchHistoryItem);
-        });
-        items.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
-        callback(items);
-      },
-      (error) => {
-        console.warn('Lỗi lắng nghe lịch sử tra cứu Firestore:', error);
-        if (onError) onError(error);
-      }
-    );
-  } catch (e) {
-    console.warn('Lỗi khởi tạo listener lịch sử tra cứu:', e);
-    return () => {};
-  }
-}
-
-/**
- * Chuyển đổi trạng thái "Đã phát chứng chỉ"
- */
-export async function toggleHistoryDaPhat(historyId: string, currentStatus: boolean): Promise<void> {
-  const nextStatus = !currentStatus;
-  const now =
-    new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) +
-    ' ' +
-    new Date().toLocaleDateString('vi-VN');
-  const nextNgayPhat = nextStatus ? now : null;
-
-  updateLocalSearchHistoryDaPhat(historyId, nextStatus, nextNgayPhat);
-
-  if (hasFirestoreWriteQuotaExceeded()) {
-    throw new Error(QUOTA_EXCEEDED_VI_MESSAGE);
-  }
-  try {
-    const docRef = doc(db, COLLECTION_HISTORY, historyId);
-    await runWriteWithQuotaGuard(
-      () =>
-        updateDoc(docRef, {
-          daPhat: nextStatus,
-          ngayPhat: nextNgayPhat,
-        }),
-      6000
-    );
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markFirestoreWriteQuotaExceeded();
-      throw new Error(QUOTA_EXCEEDED_VI_MESSAGE);
-    }
-    const errCode = (err as { code?: string } | null)?.code?.toLowerCase() || '';
-    const errMsg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (errCode === 'not-found' || errMsg.includes('no document to update')) {
-      return;
-    }
-    handleFirestoreError(err, OperationType.UPDATE, `${COLLECTION_HISTORY}/${historyId}`);
-  }
-}
-
-/**
- * Xóa 1 dòng lịch sử tra cứu
- */
-export async function deleteHistoryItem(historyId: string): Promise<void> {
-  removeLocalSearchHistoryItem(historyId);
-  if (hasFirestoreWriteQuotaExceeded()) {
-    throw new Error(QUOTA_EXCEEDED_VI_MESSAGE);
-  }
-  try {
-    await runWriteWithQuotaGuard(
-      () => deleteDoc(doc(db, COLLECTION_HISTORY, historyId)),
-      6000
-    );
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markFirestoreWriteQuotaExceeded();
-      throw new Error(QUOTA_EXCEEDED_VI_MESSAGE);
-    }
-    handleFirestoreError(err, OperationType.DELETE, `${COLLECTION_HISTORY}/${historyId}`);
-  }
-}
-
-/**
- * Xóa toàn bộ lịch sử tra cứu
- */
-export async function clearAllSearchHistory(): Promise<void> {
-  clearLocalSearchHistory();
-  if (hasFirestoreWriteQuotaExceeded()) {
-    throw new Error(QUOTA_EXCEEDED_VI_MESSAGE);
-  }
-  try {
-    const snap = await getDocs(
-      query(
-        collection(db, COLLECTION_HISTORY),
-        where('mssv', '>=', ''),
-        where('mssv', '<=', '\uf8ff')
-      )
-    );
-    const batch = writeBatch(db);
-    snap.forEach((d) => batch.delete(d.ref));
-    await runWriteWithQuotaGuard(() => batch.commit(), 10000);
-  } catch (err) {
-    if (isQuotaExceededError(err)) {
-      markFirestoreWriteQuotaExceeded();
-      throw new Error(QUOTA_EXCEEDED_VI_MESSAGE);
-    }
-    handleFirestoreError(err, OperationType.DELETE, COLLECTION_HISTORY);
-  }
-}

@@ -79,38 +79,6 @@ service cloud.firestore {
         && (data.fileNames.size() == 0 || data.fileNames[0] is string);
     }
 
-    function isValidSearchHistory(data) {
-      return data.keys().hasAll(['id', 'mssv', 'hoVaTen', 'timestamp', 'daPhat', 'status'])
-        && data.keys().hasOnly([
-          'id', 'mssv', 'hoVaTen', 'stt', 'ngayCap', 'soHieuChungChi', 'soVaoSoGoc',
-          'tenChungChi', 'donViCap', 'khoaHoc', 'nganhDaoTao', 'ngaySinh', 'noiSinh',
-          'gioiTinh', 'danToc', 'xepLoai', 'fileName', 'timestamp', 'timeFormatted',
-          'daPhat', 'ngayPhat', 'status'
-        ])
-        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
-        && data.mssv is string && data.mssv.size() > 0 && data.mssv.size() <= 64
-        && data.hoVaTen is string && data.hoVaTen.size() > 0 && data.hoVaTen.size() <= 150
-        && (!('stt' in data) || data.stt is int || data.stt is float || (data.stt is string && data.stt.size() <= 32))
-        && data.timestamp is string && data.timestamp.size() <= 64
-        && data.daPhat is bool
-        && data.status in ['found', 'not_found']
-        && (!('ngayPhat' in data) || data.ngayPhat == null || (data.ngayPhat is string && data.ngayPhat.size() <= 64))
-        && isOptionalStr(data, 'ngayCap', 60)
-        && isOptionalStr(data, 'soHieuChungChi', 100)
-        && isOptionalStr(data, 'soVaoSoGoc', 100)
-        && isOptionalStr(data, 'tenChungChi', 200)
-        && isOptionalStr(data, 'donViCap', 200)
-        && isOptionalStr(data, 'khoaHoc', 100)
-        && isOptionalStr(data, 'nganhDaoTao', 150)
-        && isOptionalStr(data, 'ngaySinh', 50)
-        && isOptionalStr(data, 'noiSinh', 150)
-        && isOptionalStr(data, 'gioiTinh', 30)
-        && isOptionalStr(data, 'danToc', 50)
-        && isOptionalStr(data, 'xepLoai', 60)
-        && isOptionalStr(data, 'fileName', 255)
-        && isOptionalStr(data, 'timeFormatted', 64);
-    }
-
     // ==================== COLLECTION RULES ====================
 
     // 1. Danh bạ chứng chỉ: Khách chỉ được tra cứu chính xác từng MSSV (get).
@@ -130,20 +98,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(metaId);
     }
 
-    // 3. Lịch sử tra cứu: Khách được tạo log tra cứu hợp lệ (daPhat = false);
-    // Cán bộ dùng mã PIN quản trị (không cần đăng nhập Firebase Admin) được xem lịch sử và cập nhật trạng thái phát bằng (daPhat, ngayPhat);
-    // Xóa log lịch sử vẫn yêu cầu tài khoản Firebase Admin.
-    match /gdqp_search_history/{historyId} {
-      allow get: if isValidId(historyId);
-      allow list: if resource.data.mssv >= '';
-      allow create: if isValidId(historyId) && isValidSearchHistory(incoming()) && incoming().daPhat == false;
-      allow update: if isValidId(historyId)
-        && isValidSearchHistory(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['daPhat', 'ngayPhat']);
-      allow delete: if isAdmin() && isValidId(historyId);
-    }
-
-    // 4. Danh sách tài khoản Cán bộ Quản trị
+    // 3. Danh sách tài khoản Cán bộ Quản trị
     match /admins/{uid} {
       allow get: if isSignedIn() && request.auth.uid == uid;
       allow list: if false;

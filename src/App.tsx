@@ -31,12 +31,12 @@ import {
   fetchRecordFromCloud,
   fetchCloudSyncStatus,
   fetchCertificatesForAdmin,
-  recordSearchEvent,
   hasFirestoreWriteQuotaExceeded,
   onFirestoreQuotaStatusChange,
   resetFirestoreWriteQuotaFlag,
   FIRESTORE_PRICING_URL,
 } from './services/firestoreService';
+import { recordSearchEventToServer } from './services/historyService';
 import {
   Lock,
   Zap,
@@ -225,7 +225,7 @@ export default function App() {
     if (match) {
       setResult(match);
       setNotFoundMssv(null);
-      recordSearchEvent(match, match.mssv).catch(console.warn);
+      recordSearchEventToServer(match, match.mssv).catch(console.warn);
       setIsSearching(false);
       return;
     }
@@ -247,14 +247,14 @@ export default function App() {
     if (nameMatches.length === 1) {
       setResult(nameMatches[0]);
       setNotFoundMssv(null);
-      recordSearchEvent(nameMatches[0], nameMatches[0].mssv).catch(console.warn);
+      recordSearchEventToServer(nameMatches[0], nameMatches[0].mssv).catch(console.warn);
     } else if (nameMatches.length > 1) {
       setMatchingList(nameMatches);
       setNotFoundMssv(null);
     } else {
       setResult(null);
       setNotFoundMssv(trimmed);
-      recordSearchEvent(null, cleanUpper).catch(console.warn);
+      recordSearchEventToServer(null, cleanUpper).catch(console.warn);
     }
     setIsSearching(false);
   };
@@ -262,7 +262,7 @@ export default function App() {
   const handleSelectMatchingRecord = (record: CertificateRecord) => {
     setResult(record);
     setMatchingList([]);
-    recordSearchEvent(record, record.mssv).catch(console.warn);
+    recordSearchEventToServer(record, record.mssv).catch(console.warn);
   };
 
   const handleDataUpdated = () => {
