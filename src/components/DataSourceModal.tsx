@@ -18,6 +18,8 @@ import {
   AlertTriangle,
   Flame,
   RotateCcw,
+  ScanSearch,
+  Copy,
 } from 'lucide-react';
 import { SyncStatus, CertificateRecord } from '../types/certificate';
 import { googleSignInAdmin, logoutGoogle, auth } from '../services/firebaseAuth';
@@ -26,6 +28,9 @@ import {
   appendRecords,
   clearAllLocalRecords,
   removeLocalRecord,
+  removeMultipleLocalRecords,
+  removeRecordsByFileName,
+  getLocalFileRecordCounts,
   resetToDemo,
   saveSyncStatus,
   getSyncStatus,
@@ -36,6 +41,11 @@ import {
   clearAllCertificatesFromCloud,
   fetchCertificatesForAdmin,
   deleteRecordFromCloud,
+  fetchFileCountsFromCloud,
+  deleteRecordsByFileNameFromCloud,
+  scanCloudDuplicates,
+  deleteMultipleCertificatesFromCloud,
+  DuplicateGroup,
   seedCloudIfEmpty,
   hasFirestoreWriteQuotaExceeded,
   onFirestoreQuotaStatusChange,
@@ -69,6 +79,8 @@ interface DataSourceModalProps {
 
 type ConfirmActionState =
   | { type: 'delete_one'; record: CertificateRecord }
+  | { type: 'delete_file'; fileName: string }
+  | { type: 'delete_duplicates'; docIds: string[]; mssvs: string[] }
   | { type: 'clear_all' }
   | null;
 
@@ -99,6 +111,14 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   const [manageSearchMssv, setManageSearchMssv] = useState('');
   const [cloudRecords, setCloudRecords] = useState<CertificateRecord[]>([]);
   const [isLoadingCloudList, setIsLoadingCloudList] = useState(false);
+  const [fileCounts, setFileCounts] = useState<Record<string, number>>({});
+  const [isLoadingFileCounts, setIsLoadingFileCounts] = useState(false);
+  const [isScanningDuplicates, setIsScanningDuplicates] = useState(false);
+  const [dupScanProgress, setDupScanProgress] = useState<{ message: string; percent: number } | null>(null);
+  const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[]>([]);
+  const [dupTotalScanned, setDupTotalScanned] = useState<number | null>(null);
+  const [hasScannedDuplicates, setHasScannedDuplicates] = useState(false);
+  const [selectedDeleteDocIds, setSelectedDeleteDocIds] = useState<Set<string>>(new Set());
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState>(null);
   const [isProcessingDelete, setIsProcessingDelete] = useState(false);
   const [isQuotaExhausted, setIsQuotaExhausted] = useState<boolean>(() =>
@@ -110,6 +130,35 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   const activeAuthEmail = userEmail || auth.currentUser?.email || null;
   const parsedFirebasePreview = parseFirebaseConfigText(firebaseSnippetInput);
   const isCustomFirebaseActive = isUsingCustomFirebaseConfig();
+
+  const loadFileCounts = async () => {
+    const files = syncStatus.fileNames || [];
+    const localCounts = getLocalFileRecordCounts();
+    if (files.length === 0) {
+      setFileCounts({});
+      return;
+    }
+    if (!auth.currentUser) {
+      setFileCounts(localCounts);
+      return;
+    }
+    setIsLoadingFileCounts(true);
+    try {
+      const cloudCounts = await fetchFileCountsFromCloud(files);
+      const merged: Record<string, number> = { ...localCounts };
+      for (const fn of files) {
+        const key = fn.trim();
+        if (typeof cloudCounts[key] === 'number' && cloudCounts[key] >= 0) {
+          merged[key] = cloudCounts[key];
+        }
+      }
+      setFileCounts(merged);
+    } catch {
+      setFileCounts(localCounts);
+    } finally {
+      setIsLoadingFileCounts(false);
+    }
+  };
 
   const loadCloudRecordsList = async (prefix: string = manageSearchMssv) => {
     if (!auth.currentUser) {
@@ -152,11 +201,14 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   }, [isOpen, initialTab]);
 
   useEffect(() => {
+    if (isOpen && (activeTab === 'manage' || activeTab === 'upload')) {
+      loadFileCounts();
+    }
     if (isOpen && activeTab === 'manage' && auth.currentUser) {
       loadCloudRecordsList(manageSearchMssv);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, activeTab, isLoggedInGoogle]);
+  }, [isOpen, activeTab, isLoggedInGoogle, syncStatus.fileNames?.length]);
 
   if (!isOpen) return null;
 
@@ -385,6 +437,102 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
     }
   };
 
+  const handleScanDuplicates = async () => {
+    if (!auth.currentUser) {
+      setErrorMsg('Vui lòng đăng nhập Google Admin trước khi kiểm tra trùng dữ liệu trên Cloud.');
+      return;
+    }
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setIsScanningDuplicates(true);
+    setDupScanProgress({ message: 'Đang chuẩn bị quét dữ liệu trên Cloud Firestore...', percent: 2 });
+
+    try {
+      const res = await scanCloudDuplicates((message, percent) => {
+        setDupScanProgress({ message, percent });
+      });
+
+      if (!res.success) {
+        throw new Error(res.error || 'Không thể quét dữ liệu trùng lặp trên Cloud.');
+      }
+
+      const defaultSelected = new Set<string>();
+      for (const grp of res.groups) {
+        for (const entry of grp.entries) {
+          if (entry.docId !== grp.recommendedKeepDocId) {
+            defaultSelected.add(entry.docId);
+          }
+        }
+      }
+
+      setDuplicateGroups(res.groups);
+      setDupTotalScanned(res.totalScanned);
+      setHasScannedDuplicates(true);
+      setSelectedDeleteDocIds(defaultSelected);
+
+      if (res.groups.length === 0) {
+        setSuccessMsg(
+          `Đã kiểm tra toàn bộ ${res.totalScanned.toLocaleString('vi-VN')} hồ sơ trên Cloud: Không phát hiện bản ghi nào bị trùng lặp!`
+        );
+      } else {
+        setSuccessMsg(
+          `Đã quét ${res.totalScanned.toLocaleString('vi-VN')} hồ sơ: Phát hiện ${res.groups.length} nhóm nghi ngờ trùng (đã gợi ý chọn ${defaultSelected.size} bản ghi trùng để xóa).`
+        );
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Lỗi khi quét kiểm tra dữ liệu trùng';
+      setErrorMsg(msg);
+    } finally {
+      setIsScanningDuplicates(false);
+      setDupScanProgress(null);
+    }
+  };
+
+  const toggleDuplicateDocSelection = (docId: string) => {
+    setSelectedDeleteDocIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(docId)) {
+        next.delete(docId);
+      } else {
+        next.add(docId);
+      }
+      return next;
+    });
+  };
+
+  const handleResetRecommendedDuplicates = () => {
+    const next = new Set<string>();
+    for (const grp of duplicateGroups) {
+      for (const entry of grp.entries) {
+        if (entry.docId !== grp.recommendedKeepDocId) {
+          next.add(entry.docId);
+        }
+      }
+    }
+    setSelectedDeleteDocIds(next);
+  };
+
+  const handleRequestDeleteSelectedDuplicates = () => {
+    if (selectedDeleteDocIds.size === 0) {
+      setErrorMsg('Vui lòng tick chọn ít nhất 1 bản ghi trùng muốn xóa.');
+      return;
+    }
+    const docIds = Array.from(selectedDeleteDocIds);
+    const mssvs: string[] = [];
+    for (const grp of duplicateGroups) {
+      for (const entry of grp.entries) {
+        if (selectedDeleteDocIds.has(entry.docId) && entry.record.mssv) {
+          mssvs.push(entry.record.mssv);
+        }
+      }
+    }
+    setConfirmAction({
+      type: 'delete_duplicates',
+      docIds,
+      mssvs: Array.from(new Set(mssvs)),
+    });
+  };
+
   const handleExecuteConfirmAction = async () => {
     if (!confirmAction) return;
     setIsProcessingDelete(true);
@@ -401,8 +549,85 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
         removeLocalRecord(target.mssv, res.totalInCloud);
         setCloudRecords((prev) => prev.filter((item) => item.mssv !== target.mssv));
         onDataUpdated();
+        loadFileCounts();
         setSuccessMsg(
           `Đã xóa chứng chỉ của sinh viên ${target.hoVaTen} (${target.mssv}) khỏi Cloud Firestore.`
+        );
+      } else if (confirmAction.type === 'delete_file') {
+        const targetFile = confirmAction.fileName;
+        setIsProcessingUpload(true);
+        setUploadProgress({
+          message: `Đang xóa dữ liệu thuộc file [${targetFile}] trên Cloud...`,
+          percent: 10,
+        });
+        const res = await deleteRecordsByFileNameFromCloud(targetFile, (msg, pct) => {
+          setUploadProgress({ message: msg, percent: pct });
+        });
+        if (!res.success) {
+          throw new Error(res.error || `Không thể xóa dữ liệu thuộc file ${targetFile}.`);
+        }
+        removeRecordsByFileName(targetFile, res.totalInCloud);
+        setCloudRecords((prev) =>
+          prev.filter((item) => (item.fileName || '').trim() !== targetFile.trim())
+        );
+        setFileCounts((prev) => {
+          const next = { ...prev };
+          delete next[targetFile.trim()];
+          return next;
+        });
+        setDuplicateGroups((prev) =>
+          prev
+            .map((grp) => ({
+              ...grp,
+              entries: grp.entries.filter(
+                (e) => (e.record.fileName || '').trim() !== targetFile.trim()
+              ),
+            }))
+            .filter((grp) => grp.entries.length >= 2)
+        );
+        onDataUpdated();
+        if (auth.currentUser && activeTab === 'manage') {
+          loadCloudRecordsList(manageSearchMssv);
+        }
+        setSuccessMsg(
+          `Đã xóa ${res.deletedCount.toLocaleString('vi-VN')} hồ sơ thuộc file [${targetFile}] khỏi hệ thống! Còn lại ${res.totalInCloud.toLocaleString('vi-VN')} chứng chỉ.`
+        );
+      } else if (confirmAction.type === 'delete_duplicates') {
+        const { docIds, mssvs } = confirmAction;
+        setIsProcessingUpload(true);
+        setUploadProgress({
+          message: `Đang xóa ${docIds.length.toLocaleString('vi-VN')} bản ghi trùng trên Cloud...`,
+          percent: 10,
+        });
+        const res = await deleteMultipleCertificatesFromCloud(docIds, (msg, pct) => {
+          setUploadProgress({ message: msg, percent: pct });
+        });
+        if (!res.success) {
+          throw new Error(res.error || 'Không thể xóa các bản ghi trùng đã chọn.');
+        }
+        removeMultipleLocalRecords(mssvs, res.totalInCloud);
+        const deletedSet = new Set(docIds);
+        setDuplicateGroups((prev) =>
+          prev
+            .map((grp) => ({
+              ...grp,
+              entries: grp.entries.filter((e) => !deletedSet.has(e.docId)),
+            }))
+            .filter((grp) => grp.entries.length >= 2)
+        );
+        setSelectedDeleteDocIds((prev) => {
+          const next = new Set(prev);
+          for (const id of docIds) next.delete(id);
+          return next;
+        });
+        setCloudRecords((prev) => prev.filter((r) => !mssvs.includes(r.mssv)));
+        onDataUpdated();
+        loadFileCounts();
+        if (auth.currentUser && activeTab === 'manage') {
+          loadCloudRecordsList(manageSearchMssv);
+        }
+        setSuccessMsg(
+          `Đã xóa ${res.deletedCount.toLocaleString('vi-VN')} bản ghi trùng lặp khỏi Cloud! Tổng dữ liệu hiện tại: ${res.totalInCloud.toLocaleString('vi-VN')} chứng chỉ.`
         );
       } else if (confirmAction.type === 'clear_all') {
         setIsProcessingUpload(true);
@@ -415,6 +640,10 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
         }
         clearAllLocalRecords();
         setCloudRecords([]);
+        setFileCounts({});
+        setDuplicateGroups([]);
+        setHasScannedDuplicates(false);
+        setSelectedDeleteDocIds(new Set());
         onDataUpdated();
         setSuccessMsg('Đã xóa sạch toàn bộ danh sách chứng chỉ trên Cloud Firestore thành công!');
       }
@@ -836,22 +1065,59 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                 )}
 
                 {syncStatus.fileNames && syncStatus.fileNames.length > 0 && (
-                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-600 font-medium">Các đợt file đã nạp cộng dồn:</span>
-                      <span className="font-mono font-bold text-[#004B8D]">
-                        {syncStatus.fileNames.length} file
+                  <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-700 font-bold">
+                        Các đợt file đã nạp cộng dồn ({syncStatus.fileNames.length} file):
                       </span>
+                      <button
+                        type="button"
+                        onClick={loadFileCounts}
+                        disabled={isLoadingFileCounts}
+                        className="text-[11px] font-semibold text-[#004B8D] hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingFileCounts ? 'animate-spin' : ''}`} />
+                        <span>{isLoadingFileCounts ? 'Đang đếm...' : 'Đếm số hồ sơ'}</span>
+                      </button>
                     </div>
-                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-                      {syncStatus.fileNames.map((fn, idx) => (
-                        <span
-                          key={idx}
-                          className="bg-white text-slate-700 text-[11px] font-mono px-2 py-0.5 rounded border border-slate-200"
-                        >
-                          {fn}
-                        </span>
-                      ))}
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                      {syncStatus.fileNames.map((fn, idx) => {
+                        const count = fileCounts[fn.trim()];
+                        return (
+                          <div
+                            key={`${fn}-${idx}`}
+                            className="flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+                              <span className="font-mono text-[11px] font-semibold text-slate-800 truncate">
+                                {fn}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {typeof count === 'number' && count >= 0 && (
+                                <span className="text-[11px] font-mono font-bold text-[#004B8D] bg-blue-50 px-2 py-0.5 rounded border border-blue-200">
+                                  {count.toLocaleString('vi-VN')} hồ sơ
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setConfirmAction({ type: 'delete_file', fileName: fn })}
+                                disabled={!isFirebaseAuthenticated || isProcessingUpload}
+                                title={
+                                  isFirebaseAuthenticated
+                                    ? `Xóa toàn bộ dữ liệu thuộc file ${fn}`
+                                    : 'Cần đăng nhập Google Admin để xóa theo file'
+                                }
+                                className="inline-flex items-center gap-1 text-rose-600 hover:text-white hover:bg-rose-600 bg-rose-50 border border-rose-200 px-2 py-1 rounded-lg font-bold text-[11px] transition-colors cursor-pointer disabled:opacity-40"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Xóa file</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -879,9 +1145,9 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
               </div>
             )}
 
-            {/* TAB 3: MANAGE & DELETE */}
+            {/* TAB 3: MANAGE, DELETE BY FILE & CHECK DUPLICATES */}
             {activeTab === 'manage' && (
-              <div className="space-y-4">
+              <div className="space-y-5">
                 {!isFirebaseAuthenticated && (
                   <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="flex items-start gap-2.5">
@@ -889,7 +1155,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                       <div>
                         <strong className="font-bold block">Yêu cầu đăng nhập Google Admin</strong>
                         <span>
-                          Để bảo vệ dữ liệu theo Security Rules, chỉ Cán bộ Quản trị đã đăng nhập Firebase mới được xem danh sách và xóa bản ghi trên Cloud.
+                          Để bảo vệ dữ liệu theo Security Rules, chỉ Cán bộ Quản trị đã đăng nhập Firebase mới được xem danh sách, quét trùng lặp và xóa dữ liệu trên Cloud.
                         </span>
                       </div>
                     </div>
@@ -903,90 +1169,349 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                   </div>
                 )}
 
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    loadCloudRecordsList(manageSearchMssv);
-                  }}
-                  className="flex flex-col sm:flex-row gap-2"
-                >
-                  <div className="relative flex-1 flex items-center">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
-                    <input
-                      type="text"
-                      value={manageSearchMssv}
-                      onChange={(e) => setManageSearchMssv(e.target.value)}
-                      placeholder="Lọc theo đầu MSSV (VD: B210... hoặc để trống xem 50 hồ sơ đầu)"
-                      className="w-full text-xs py-2.5 pl-9 pr-3 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#00529C] font-mono uppercase"
-                    />
+                {uploadProgress && (
+                  <div className="space-y-1.5 p-3.5 rounded-xl bg-blue-50/70 border border-blue-200">
+                    <div className="flex justify-between text-xs text-[#003B73] font-semibold">
+                      <span>{uploadProgress.message}</span>
+                      <span className="font-mono font-bold text-[#004B8D]">{uploadProgress.percent}%</span>
+                    </div>
+                    <div className="w-full bg-blue-100 rounded-full h-2.5 overflow-hidden">
+                      <div
+                        className="bg-[#004B8D] h-2.5 rounded-full transition-all duration-300"
+                        style={{ width: `${uploadProgress.percent}%` }}
+                      />
+                    </div>
                   </div>
-                  <button
-                    type="submit"
-                    disabled={isLoadingCloudList || !isFirebaseAuthenticated}
-                    className="flex items-center justify-center space-x-1.5 bg-[#004B8D] hover:bg-[#00529C] text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCloudList ? 'animate-spin' : ''}`} />
-                    <span>{isLoadingCloudList ? 'Đang tải...' : 'Tải danh sách'}</span>
-                  </button>
-                </form>
+                )}
 
-                <div className="border border-slate-200 rounded-2xl overflow-hidden bg-white">
-                  <div className="overflow-x-auto max-h-72">
-                    <table className="w-full text-left text-xs border-collapse">
-                      <thead className="bg-[#002855] text-white sticky top-0 z-10">
-                        <tr>
-                          <th className="py-2.5 px-3 font-bold">MSSV</th>
-                          <th className="py-2.5 px-3 font-bold">Họ và tên</th>
-                          <th className="py-2.5 px-3 font-bold">Ngày sinh</th>
-                          <th className="py-2.5 px-3 font-bold">Số lưu vào sổ gốc</th>
-                          <th className="py-2.5 px-3 font-bold text-right">Thao tác</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {isLoadingCloudList ? (
+                {/* SECTION 1: DELETE BY UPLOADED FILE */}
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <FileSpreadsheet className="w-4 h-4 text-[#004B8D]" />
+                      <div>
+                        <h4 className="text-xs font-bold text-slate-900">
+                          1. Xóa theo File Excel đã upload cộng dồn
+                        </h4>
+                        <p className="text-[11px] text-slate-500">
+                          Gỡ bỏ toàn bộ chứng chỉ thuộc một file cụ thể nếu nhập nhầm hoặc cần nạp lại file đó.
+                        </p>
+                      </div>
+                    </div>
+                    {syncStatus.fileNames && syncStatus.fileNames.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={loadFileCounts}
+                        disabled={isLoadingFileCounts}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-[#004B8D] bg-white hover:bg-blue-50 px-2.5 py-1.5 rounded-lg border border-blue-200 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isLoadingFileCounts ? 'animate-spin' : ''}`} />
+                        <span>{isLoadingFileCounts ? 'Đang đếm...' : 'Cập nhật số lượng'}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {!syncStatus.fileNames || syncStatus.fileNames.length === 0 ? (
+                    <div className="text-xs text-slate-500 bg-white rounded-xl border border-dashed border-slate-200 py-4 text-center">
+                      Chưa ghi nhận tên file Excel nào được nạp cộng dồn.
+                    </div>
+                  ) : (
+                    <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
+                      {syncStatus.fileNames.map((fn, idx) => {
+                        const count = fileCounts[fn.trim()];
+                        return (
+                          <div
+                            key={`${fn}-${idx}`}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white px-3.5 py-2.5 rounded-xl border border-slate-200"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="font-mono text-xs font-bold text-slate-800 truncate">
+                                  {fn}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {isLoadingFileCounts && typeof count !== 'number'
+                                    ? 'Đang đếm trên Cloud...'
+                                    : typeof count === 'number' && count >= 0
+                                      ? `Hiện có ${count.toLocaleString('vi-VN')} hồ sơ thuộc file này`
+                                      : 'Nhấn "Cập nhật số lượng" để xem số hồ sơ'}
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmAction({ type: 'delete_file', fileName: fn })}
+                              disabled={!isFirebaseAuthenticated || isProcessingUpload || isProcessingDelete}
+                              className="shrink-0 inline-flex items-center justify-center gap-1.5 text-rose-600 hover:text-white hover:bg-rose-600 bg-rose-50 border border-rose-200 px-3 py-1.5 rounded-xl font-bold text-xs transition-colors cursor-pointer disabled:opacity-40"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Xóa dữ liệu file này</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* SECTION 2: CHECK & DELETE DUPLICATE RECORDS */}
+                <div className="p-4 rounded-2xl bg-blue-50/40 border border-blue-200 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2">
+                      <Copy className="w-4 h-4 text-[#004B8D] shrink-0 mt-0.5" />
+                      <div>
+                        <h4 className="text-xs font-bold text-[#002855]">
+                          2. Kiểm tra &amp; Xóa dữ liệu trùng lặp
+                        </h4>
+                        <p className="text-[11px] text-slate-600">
+                          Đối chiếu toàn bộ dữ liệu trên Cloud để phát hiện các bản ghi trùng <strong>Số lưu vào sổ gốc</strong>, trùng <strong>Họ tên &amp; Ngày sinh</strong>, trùng <strong>MSSV</strong> hoặc trùng <strong>mã văn bằng nội bộ</strong>.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleScanDuplicates}
+                      disabled={isScanningDuplicates || isProcessingUpload || !isFirebaseAuthenticated}
+                      className="shrink-0 inline-flex items-center justify-center gap-1.5 bg-[#004B8D] hover:bg-[#00529C] text-white font-bold text-xs px-3.5 py-2 rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                    >
+                      <ScanSearch className={`w-4 h-4 ${isScanningDuplicates ? 'animate-pulse' : ''}`} />
+                      <span>{isScanningDuplicates ? 'Đang quét trùng...' : 'Kiểm tra trùng dữ liệu'}</span>
+                    </button>
+                  </div>
+
+                  {dupScanProgress && (
+                    <div className="space-y-1.5 p-3 rounded-xl bg-white border border-blue-200">
+                      <div className="flex justify-between text-xs text-[#003B73] font-semibold">
+                        <span>{dupScanProgress.message}</span>
+                        <span className="font-mono font-bold text-[#004B8D]">{dupScanProgress.percent}%</span>
+                      </div>
+                      <div className="w-full bg-blue-100 rounded-full h-2 overflow-hidden">
+                        <div
+                          className="bg-[#004B8D] h-2 rounded-full transition-all duration-300"
+                          style={{ width: `${dupScanProgress.percent}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {hasScannedDuplicates && duplicateGroups.length === 0 && !isScanningDuplicates && (
+                    <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-2 font-semibold">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>
+                        Đã quét {dupTotalScanned?.toLocaleString('vi-VN') || 0} hồ sơ trên Cloud — Không phát hiện dữ liệu trùng lặp!
+                      </span>
+                    </div>
+                  )}
+
+                  {duplicateGroups.length > 0 && (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-3 rounded-xl border border-amber-200 text-xs">
+                        <div className="text-slate-700">
+                          Phát hiện <strong className="text-rose-700">{duplicateGroups.length} nhóm trùng</strong>{' '}
+                          (đã chọn xóa <strong className="text-rose-700">{selectedDeleteDocIds.size}</strong> bản ghi).
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleResetRecommendedDuplicates}
+                            className="text-[11px] font-semibold text-[#004B8D] hover:underline px-2 py-1 cursor-pointer"
+                          >
+                            Chọn lại theo gợi ý
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleRequestDeleteSelectedDuplicates}
+                            disabled={selectedDeleteDocIds.size === 0 || isProcessingUpload || isProcessingDelete}
+                            className="inline-flex items-center gap-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs px-3 py-1.5 rounded-xl shadow-xs cursor-pointer disabled:opacity-40"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Xóa {selectedDeleteDocIds.size} bản ghi trùng đã chọn</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+                        {duplicateGroups.map((grp, gIdx) => (
+                          <div
+                            key={grp.groupId}
+                            className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs"
+                          >
+                            <div className="px-3.5 py-2 bg-amber-50/80 border-b border-amber-200/70 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-bold text-amber-900">Nhóm #{gIdx + 1}:</span>
+                                {grp.reasons.map((reason, rIdx) => (
+                                  <span
+                                    key={rIdx}
+                                    className="font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded"
+                                  >
+                                    {reason}
+                                  </span>
+                                ))}
+                              </div>
+                              <span className="text-slate-600 font-medium">{grp.matchSummary}</span>
+                            </div>
+
+                            <div className="divide-y divide-slate-100">
+                              {grp.entries.map((entry) => {
+                                const rec = entry.record;
+                                const isCheckedForDelete = selectedDeleteDocIds.has(entry.docId);
+                                const isRecommendedKeep = entry.docId === grp.recommendedKeepDocId;
+
+                                return (
+                                  <label
+                                    key={entry.docId}
+                                    className={`flex items-start gap-3 px-3.5 py-2.5 text-xs cursor-pointer transition-colors ${
+                                      isCheckedForDelete ? 'bg-rose-50/50 hover:bg-rose-50' : 'hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={isCheckedForDelete}
+                                      onChange={() => toggleDuplicateDocSelection(entry.docId)}
+                                      className="mt-1 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+                                    />
+                                    <div className="flex-1 min-w-0 space-y-1">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-mono font-bold text-[#003B73]">
+                                          {rec.mssv}
+                                        </span>
+                                        <span className="font-bold text-slate-800">{rec.hoVaTen}</span>
+                                        <span className="font-mono text-slate-600">
+                                          NS: {rec.ngaySinh || '—'}
+                                        </span>
+                                        {isRecommendedKeep && (
+                                          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                            Khuyên giữ lại
+                                          </span>
+                                        )}
+                                        <span
+                                          className={`ml-auto text-[10px] font-bold px-2 py-0.5 rounded ${
+                                            isCheckedForDelete
+                                              ? 'text-rose-700 bg-rose-100'
+                                              : 'text-emerald-700 bg-emerald-100'
+                                          }`}
+                                        >
+                                          {isCheckedForDelete ? 'Sẽ xóa' : 'Giữ lại'}
+                                        </span>
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] text-slate-500">
+                                        <span>
+                                          Sổ gốc: <strong className="font-mono text-amber-700">{rec.soVaoSoGoc || '—'}</strong>
+                                        </span>
+                                        {rec.nganhDaoTao && rec.nganhDaoTao !== '—' && (
+                                          <span>Ngành: {rec.nganhDaoTao}</span>
+                                        )}
+                                        {rec.khoaHoc && rec.khoaHoc !== '—' && (
+                                          <span>Khóa: {rec.khoaHoc}</span>
+                                        )}
+                                        <span>
+                                          File: <span className="font-mono">{rec.fileName || 'Không rõ'}</span>
+                                        </span>
+                                      </div>
+                                    </div>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* SECTION 3: SEARCH BY MSSV & CLEAR ALL */}
+                <div className="space-y-3 pt-1">
+                  <div className="text-xs font-bold text-slate-800">
+                    3. Tra cứu &amp; Xóa từng hồ sơ theo MSSV
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      loadCloudRecordsList(manageSearchMssv);
+                    }}
+                    className="flex flex-col sm:flex-row gap-2"
+                  >
+                    <div className="relative flex-1 flex items-center">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={manageSearchMssv}
+                        onChange={(e) => setManageSearchMssv(e.target.value)}
+                        placeholder="Lọc theo đầu MSSV (VD: B210... hoặc để trống xem 50 hồ sơ đầu)"
+                        className="w-full text-xs py-2.5 pl-9 pr-3 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#00529C] font-mono uppercase"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={isLoadingCloudList || !isFirebaseAuthenticated}
+                      className="flex items-center justify-center space-x-1.5 bg-[#004B8D] hover:bg-[#00529C] text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCloudList ? 'animate-spin' : ''}`} />
+                      <span>{isLoadingCloudList ? 'Đang tải...' : 'Tải danh sách'}</span>
+                    </button>
+                  </form>
+
+                  <div className="border border-slate-200 rounded-2xl overflow-hidden bg-white">
+                    <div className="overflow-x-auto max-h-64">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead className="bg-[#002855] text-white sticky top-0 z-10">
                           <tr>
-                            <td colSpan={5} className="py-8 text-center text-slate-400">
-                              Đang tải dữ liệu từ Cloud Firestore...
-                            </td>
+                            <th className="py-2.5 px-3 font-bold">MSSV</th>
+                            <th className="py-2.5 px-3 font-bold">Họ và tên</th>
+                            <th className="py-2.5 px-3 font-bold">Ngày sinh</th>
+                            <th className="py-2.5 px-3 font-bold">Số lưu vào sổ gốc</th>
+                            <th className="py-2.5 px-3 font-bold text-right">Thao tác</th>
                           </tr>
-                        ) : cloudRecords.length === 0 ? (
-                          <tr>
-                            <td colSpan={5} className="py-8 text-center text-slate-400">
-                              {isFirebaseAuthenticated
-                                ? 'Không có bản ghi phù hợp hoặc dữ liệu trên Cloud đang trống.'
-                                : 'Vui lòng đăng nhập Google Admin để xem danh sách.'}
-                            </td>
-                          </tr>
-                        ) : (
-                          cloudRecords.map((rec) => (
-                            <tr key={rec.mssv} className="hover:bg-blue-50/50 transition-colors">
-                              <td className="py-2.5 px-3 font-mono font-bold text-[#003B73]">
-                                {rec.mssv}
-                              </td>
-                              <td className="py-2.5 px-3 font-semibold text-slate-800">
-                                {rec.hoVaTen}
-                              </td>
-                              <td className="py-2.5 px-3 font-mono text-slate-600">
-                                {rec.ngaySinh || '—'}
-                              </td>
-                              <td className="py-2.5 px-3 font-mono font-bold text-amber-700">
-                                {rec.soVaoSoGoc || '—'}
-                              </td>
-                              <td className="py-2.5 px-3 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmAction({ type: 'delete_one', record: rec })}
-                                  className="inline-flex items-center space-x-1 text-rose-600 hover:text-white hover:bg-rose-600 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg font-bold text-[11px] transition-colors cursor-pointer"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  <span>Xóa</span>
-                                </button>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {isLoadingCloudList ? (
+                            <tr>
+                              <td colSpan={5} className="py-8 text-center text-slate-400">
+                                Đang tải dữ liệu từ Cloud Firestore...
                               </td>
                             </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
+                          ) : cloudRecords.length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="py-8 text-center text-slate-400">
+                                {isFirebaseAuthenticated
+                                  ? 'Không có bản ghi phù hợp hoặc dữ liệu trên Cloud đang trống.'
+                                  : 'Vui lòng đăng nhập Google Admin để xem danh sách.'}
+                              </td>
+                            </tr>
+                          ) : (
+                            cloudRecords.map((rec) => (
+                              <tr key={rec.mssv} className="hover:bg-blue-50/50 transition-colors">
+                                <td className="py-2.5 px-3 font-mono font-bold text-[#003B73]">
+                                  {rec.mssv}
+                                </td>
+                                <td className="py-2.5 px-3 font-semibold text-slate-800">
+                                  {rec.hoVaTen}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono text-slate-600">
+                                  {rec.ngaySinh || '—'}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono font-bold text-amber-700">
+                                  {rec.soVaoSoGoc || '—'}
+                                </td>
+                                <td className="py-2.5 px-3 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmAction({ type: 'delete_one', record: rec })}
+                                    className="inline-flex items-center space-x-1 text-rose-600 hover:text-white hover:bg-rose-600 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg font-bold text-[11px] transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Xóa</span>
+                                  </button>
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 </div>
 
@@ -1069,14 +1594,30 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
         title={
           confirmAction?.type === 'delete_one'
             ? `Xóa chứng chỉ MSSV ${confirmAction.record.mssv}`
-            : 'Xác nhận xóa toàn bộ dữ liệu Cloud'
+            : confirmAction?.type === 'delete_file'
+              ? `Xóa dữ liệu file "${confirmAction.fileName}"`
+              : confirmAction?.type === 'delete_duplicates'
+                ? `Xóa ${confirmAction.docIds.length} bản ghi trùng lặp`
+                : 'Xác nhận xóa toàn bộ dữ liệu Cloud'
         }
         message={
           confirmAction?.type === 'delete_one'
             ? `Bạn có chắc chắn muốn xóa vĩnh viễn chứng chỉ của sinh viên "${confirmAction.record.hoVaTen}" (MSSV: ${confirmAction.record.mssv}) khỏi Cloud Firestore?`
-            : 'CẢNH BÁO: Thao tác này sẽ xóa vĩnh viễn TOÀN BỘ danh sách chứng chỉ đang lưu trên Cloud Firestore. Không thể hoàn tác!'
+            : confirmAction?.type === 'delete_file'
+              ? `Bạn có chắc chắn muốn xóa toàn bộ chứng chỉ đã nạp từ file "${confirmAction.fileName}" khỏi Cloud Firestore và bộ nhớ đệm? Thao tác này không thể hoàn tác!`
+              : confirmAction?.type === 'delete_duplicates'
+                ? `Bạn có chắc chắn muốn xóa vĩnh viễn ${confirmAction.docIds.length} bản ghi trùng lặp đã chọn khỏi Cloud Firestore? Các bản ghi giữ lại vẫn được bảo toàn.`
+                : 'CẢNH BÁO: Thao tác này sẽ xóa vĩnh viễn TOÀN BỘ danh sách chứng chỉ đang lưu trên Cloud Firestore. Không thể hoàn tác!'
         }
-        confirmLabel={confirmAction?.type === 'delete_one' ? 'Xóa bản ghi này' : 'Xóa toàn bộ dữ liệu'}
+        confirmLabel={
+          confirmAction?.type === 'delete_one'
+            ? 'Xóa bản ghi này'
+            : confirmAction?.type === 'delete_file'
+              ? 'Xóa dữ liệu file này'
+              : confirmAction?.type === 'delete_duplicates'
+                ? `Xóa ${confirmAction.docIds.length} bản ghi trùng`
+                : 'Xóa toàn bộ dữ liệu'
+        }
         variant="danger"
         isProcessing={isProcessingDelete}
         onConfirm={handleExecuteConfirmAction}

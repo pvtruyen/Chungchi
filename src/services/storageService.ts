@@ -217,12 +217,13 @@ export function removeLocalRecord(mssv: string, newCloudTotal?: number): void {
   const cleanMssv = mssv.trim().toUpperCase();
   recordsIndex.delete(cleanMssv);
 
+  const allRecords = Array.from(recordsIndex.values());
   try {
-    const subset = Array.from(recordsIndex.values()).slice(-1500);
-    localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(subset));
+    localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(allRecords.slice(-1500)));
   } catch {
     // ignore
   }
+  saveRecordsToIndexedDb(allRecords).catch(console.warn);
 
   const currentStatus = getSyncStatus();
   saveSyncStatus({
@@ -230,6 +231,74 @@ export function removeLocalRecord(mssv: string, newCloudTotal?: number): void {
     totalRecords: typeof newCloudTotal === 'number' ? newCloudTotal : recordsIndex.size,
     lastUpdated: new Date().toLocaleString('vi-VN'),
   });
+}
+
+export function removeMultipleLocalRecords(mssvList: string[], newCloudTotal?: number): void {
+  if (!mssvList || mssvList.length === 0) return;
+  for (const m of mssvList) {
+    if (m) {
+      recordsIndex.delete(m.trim().toUpperCase());
+    }
+  }
+
+  const allRecords = Array.from(recordsIndex.values());
+  try {
+    localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(allRecords.slice(-1500)));
+  } catch {
+    // ignore
+  }
+  saveRecordsToIndexedDb(allRecords).catch(console.warn);
+
+  const currentStatus = getSyncStatus();
+  saveSyncStatus({
+    ...currentStatus,
+    totalRecords: typeof newCloudTotal === 'number' ? newCloudTotal : recordsIndex.size,
+    lastUpdated: new Date().toLocaleString('vi-VN'),
+  });
+}
+
+export function removeRecordsByFileName(fileName: string, newCloudTotal?: number): number {
+  const target = fileName.trim();
+  if (!target) return 0;
+
+  let removedCount = 0;
+  for (const [key, rec] of recordsIndex.entries()) {
+    if ((rec.fileName || '').trim() === target) {
+      recordsIndex.delete(key);
+      removedCount++;
+    }
+  }
+
+  const allRecords = Array.from(recordsIndex.values());
+  try {
+    localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(allRecords.slice(-1500)));
+  } catch {
+    // ignore
+  }
+  saveRecordsToIndexedDb(allRecords).catch(console.warn);
+
+  const currentStatus = getSyncStatus();
+  const updatedFiles = (currentStatus.fileNames || []).filter((fn) => fn.trim() !== target);
+  saveSyncStatus({
+    ...currentStatus,
+    totalRecords: typeof newCloudTotal === 'number' ? newCloudTotal : recordsIndex.size,
+    fileCount: updatedFiles.length,
+    fileNames: updatedFiles,
+    lastUpdated: new Date().toLocaleString('vi-VN'),
+  });
+
+  return removedCount;
+}
+
+export function getLocalFileRecordCounts(): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const rec of recordsIndex.values()) {
+    const fn = (rec.fileName || '').trim();
+    if (fn) {
+      counts[fn] = (counts[fn] || 0) + 1;
+    }
+  }
+  return counts;
 }
 
 /**

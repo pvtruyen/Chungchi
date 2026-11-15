@@ -12,7 +12,12 @@ import {
   query,
   where,
   orderBy,
+  startAfter,
   onSnapshot,
+  Query,
+  QuerySnapshot,
+  QueryDocumentSnapshot,
+  DocumentData,
 } from 'firebase/firestore';
 import {
   db,
@@ -774,6 +779,588 @@ export async function clearAllCertificatesFromCloud(
       success: false,
       error: isPermError
         ? 'Không đủ quyền xóa dữ liệu. Vui lòng đăng nhập tài khoản Cán bộ Quản trị (Firebase Auth).'
+        : rawMsg,
+    };
+  }
+}
+
+/**
+ * Đếm số lượng chứng chỉ trên Cloud theo từng tên file đã nạp cộng dồn
+ */
+export async function fetchFileCountsFromCloud(
+  fileNames: string[]
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  if (!fileNames || fileNames.length === 0 || !auth.currentUser) {
+    return counts;
+  }
+
+  const uniqueFiles = Array.from(new Set(fileNames.map((f) => f.trim()).filter(Boolean)));
+  const CONCURRENCY = 5;
+
+  for (let i = 0; i < uniqueFiles.length; i += CONCURRENCY) {
+    const chunk = uniqueFiles.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (fn) => {
+        try {
+          const q = query(collection(db, COLLECTION_CERTIFICATES), where('fileName', '==', fn));
+          const snap = await getCountFromServer(q);
+          counts[fn] = snap.data().count;
+        } catch {
+          counts[fn] = -1;
+        }
+      })
+    );
+  }
+
+  return counts;
+}
+
+/**
+ * Xóa toàn bộ chứng chỉ thuộc một file Excel đã upload cộng dồn khỏi Cloud Firestore
+ */
+export async function deleteRecordsByFileNameFromCloud(
+  fileName: string,
+  onProgress?: (message: string, percent: number) => void
+): Promise<{ success: boolean; deletedCount: number; totalInCloud: number; error?: string }> {
+  const targetFile = fileName.trim();
+  if (!targetFile) {
+    return { success: false, deletedCount: 0, totalInCloud: 0, error: 'Tên file không hợp lệ.' };
+  }
+  if (hasFirestoreWriteQuotaExceeded()) {
+    return { success: false, deletedCount: 0, totalInCloud: 0, error: QUOTA_EXCEEDED_VI_MESSAGE };
+  }
+
+  try {
+    if (onProgress) {
+      onProgress(`Đang tìm hồ sơ thuộc file [${targetFile}] trên Cloud...`, 10);
+    }
+
+    let targetDocs: QueryDocumentSnapshot<DocumentData>[] = [];
+    try {
+      const snap = await getDocs(
+        query(collection(db, COLLECTION_CERTIFICATES), where('fileName', '==', targetFile))
+      );
+      targetDocs = snap.docs;
+    } catch (queryErr: unknown) {
+      const errMsg = (queryErr instanceof Error ? queryErr.message : String(queryErr)).toLowerCase();
+      if (!errMsg.includes('permission') && !errMsg.includes('insufficient')) {
+        throw queryErr;
+      }
+      // Fallback phân trang theo mssv nếu Rules dự án tùy chỉnh chưa mở query theo fileName
+      let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+      let scanned = 0;
+      while (true) {
+        const pageQuery: Query<DocumentData> = lastDoc
+          ? query(
+              collection(db, COLLECTION_CERTIFICATES),
+              where('mssv', '>=', ''),
+              where('mssv', '<=', '\uf8ff'),
+              orderBy('mssv'),
+              startAfter(lastDoc),
+              limit(2500)
+            )
+          : query(
+              collection(db, COLLECTION_CERTIFICATES),
+              where('mssv', '>=', ''),
+              where('mssv', '<=', '\uf8ff'),
+              orderBy('mssv'),
+              limit(2500)
+            );
+        const pageSnap: QuerySnapshot<DocumentData> = await getDocs(pageQuery);
+        if (pageSnap.empty) break;
+
+        for (const d of pageSnap.docs) {
+          const fn = String((d.data() as Partial<CertificateRecord>).fileName || '').trim();
+          if (fn === targetFile) {
+            targetDocs.push(d);
+          }
+        }
+        scanned += pageSnap.docs.length;
+        if (onProgress) {
+          onProgress(`Đang quét tìm hồ sơ thuộc [${targetFile}]: ${scanned.toLocaleString('vi-VN')}...`, 25);
+        }
+        lastDoc = pageSnap.docs[pageSnap.docs.length - 1];
+        if (pageSnap.docs.length < 2500) break;
+      }
+    }
+
+    const totalToDelete = targetDocs.length;
+    if (totalToDelete > 0) {
+      const BATCH_SIZE = 450;
+      const CONCURRENCY = 4;
+      const batches: { batch: ReturnType<typeof writeBatch>; count: number }[] = [];
+
+      for (let i = 0; i < totalToDelete; i += BATCH_SIZE) {
+        const chunk = targetDocs.slice(i, i + BATCH_SIZE);
+        const batch = writeBatch(db);
+        for (const d of chunk) {
+          batch.delete(d.ref);
+        }
+        batches.push({ batch, count: chunk.length });
+      }
+
+      let deleted = 0;
+      for (let i = 0; i < batches.length; i += CONCURRENCY) {
+        const group = batches.slice(i, i + CONCURRENCY);
+        await runWriteWithQuotaGuard(
+          () => Promise.all(group.map((g) => g.batch.commit())),
+          15000
+        );
+        deleted += group.reduce((sum, g) => sum + g.count, 0);
+
+        const pct = Math.min(92, 25 + Math.round((deleted / totalToDelete) * 65));
+        if (onProgress) {
+          onProgress(
+            `Đang xóa dữ liệu [${targetFile}]: ${deleted.toLocaleString('vi-VN')}/${totalToDelete.toLocaleString('vi-VN')}...`,
+            pct
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    const existingMeta = await fetchCloudSyncStatus();
+    let totalInCloud = Math.max(0, (existingMeta?.totalRecords || 0) - totalToDelete);
+    try {
+      totalInCloud = await countCertificatesOnCloud();
+    } catch {
+      // keep fallback count
+    }
+
+    const remainingFiles = (existingMeta?.fileNames || []).filter(
+      (fn) => fn.trim() !== targetFile
+    );
+
+    const updatedStatus: SyncStatus = {
+      source: existingMeta?.source || 'local_excel',
+      totalRecords: totalInCloud,
+      lastUpdated: new Date().toLocaleString('vi-VN'),
+      fileCount: remainingFiles.length,
+      fileNames: remainingFiles,
+    };
+
+    await runWriteWithQuotaGuard(
+      () => setDoc(doc(db, COLLECTION_META, DOC_STATUS), updatedStatus, { merge: true }),
+      8000
+    );
+
+    if (onProgress) {
+      onProgress(
+        `Đã xóa ${totalToDelete.toLocaleString('vi-VN')} hồ sơ thuộc file [${targetFile}]!`,
+        100
+      );
+    }
+
+    return { success: true, deletedCount: totalToDelete, totalInCloud };
+  } catch (err: unknown) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExceeded();
+      return { success: false, deletedCount: 0, totalInCloud: 0, error: QUOTA_EXCEEDED_VI_MESSAGE };
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const isPermError =
+      rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('insufficient');
+    return {
+      success: false,
+      deletedCount: 0,
+      totalInCloud: 0,
+      error: isPermError
+        ? 'Không đủ quyền xóa dữ liệu theo file. Vui lòng đăng nhập Google Admin và đảm bảo đã cập nhật Firestore Rules.'
+        : rawMsg,
+    };
+  }
+}
+
+export type DuplicateReason =
+  | 'so_vao_so'
+  | 'ho_ten_ngay_sinh'
+  | 'so_hieu_noi_bo'
+  | 'mssv_trung';
+
+export interface CloudCertificateEntry {
+  docId: string;
+  record: CertificateRecord;
+  updatedAt?: string;
+}
+
+export interface DuplicateGroup {
+  groupId: string;
+  reasons: string[];
+  matchSummary: string;
+  recommendedKeepDocId: string;
+  entries: CloudCertificateEntry[];
+}
+
+function normalizeDuplicateText(value: string): string {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeDuplicateDate(value: string): string {
+  const cleaned = String(value || '').trim();
+  if (!cleaned || cleaned === '-' || cleaned === '—') return '';
+  const digitsMatch = cleaned.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+  if (digitsMatch) {
+    const d = digitsMatch[1].padStart(2, '0');
+    const m = digitsMatch[2].padStart(2, '0');
+    const y = digitsMatch[3].length === 2 ? `20${digitsMatch[3]}` : digitsMatch[3];
+    return `${d}/${m}/${y}`;
+  }
+  return normalizeDuplicateText(cleaned);
+}
+
+function scoreRecordCompleteness(entry: CloudCertificateEntry): number {
+  const r = entry.record;
+  let score = 0;
+  if (r.hoVaTen && !normalizeDuplicateText(r.hoVaTen).startsWith('SINH VIEN ')) score += 3;
+  if (r.ngaySinh && r.ngaySinh !== '—' && r.ngaySinh !== '-') score += 2;
+  if (r.noiSinh && r.noiSinh !== '—' && r.noiSinh !== '-') score += 1;
+  if (r.nganhDaoTao && r.nganhDaoTao !== '—') score += 2;
+  if (r.khoaHoc && r.khoaHoc !== '—') score += 1;
+  if (r.soVaoSoGoc && r.soVaoSoGoc !== '—' && r.soVaoSoGoc !== '-') score += 3;
+  if (r.soHieuChungChi && r.soHieuChungChi !== '—' && r.soHieuChungChi !== '-') score += 2;
+  if (r.ngayCap && r.ngayCap !== '—' && r.ngayCap !== '-') score += 1;
+  if (r.fileName) score += 1;
+  return score;
+}
+
+/**
+ * Quét toàn bộ dữ liệu trên Cloud Firestore (phân trang) để phát hiện hồ sơ trùng lặp
+ */
+export async function scanCloudDuplicates(
+  onProgress?: (message: string, percent: number) => void
+): Promise<{
+  success: boolean;
+  totalScanned: number;
+  groups: DuplicateGroup[];
+  error?: string;
+}> {
+  if (!auth.currentUser) {
+    return {
+      success: false,
+      totalScanned: 0,
+      groups: [],
+      error: 'Vui lòng đăng nhập Google Admin để thực hiện quét dữ liệu trùng lặp.',
+    };
+  }
+
+  try {
+    let estimatedTotal = 0;
+    try {
+      estimatedTotal = await countCertificatesOnCloud();
+    } catch {
+      const meta = await fetchCloudSyncStatus();
+      estimatedTotal = meta?.totalRecords || 0;
+    }
+
+    if (onProgress) {
+      onProgress('Đang tải dữ liệu chứng chỉ từ Cloud Firestore để kiểm tra trùng...', 5);
+    }
+
+    const entries: CloudCertificateEntry[] = [];
+    let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+    const PAGE_SIZE = 2500;
+
+    while (true) {
+      const pageQuery: Query<DocumentData> = lastDoc
+        ? query(
+            collection(db, COLLECTION_CERTIFICATES),
+            where('mssv', '>=', ''),
+            where('mssv', '<=', '\uf8ff'),
+            orderBy('mssv'),
+            startAfter(lastDoc),
+            limit(PAGE_SIZE)
+          )
+        : query(
+            collection(db, COLLECTION_CERTIFICATES),
+            where('mssv', '>=', ''),
+            where('mssv', '<=', '\uf8ff'),
+            orderBy('mssv'),
+            limit(PAGE_SIZE)
+          );
+
+      const snap: QuerySnapshot<DocumentData> = await getDocs(pageQuery);
+      if (snap.empty) break;
+
+      for (const docSnap of snap.docs) {
+        const data = docSnap.data() as CertificateRecord & { updatedAt?: string };
+        entries.push({
+          docId: docSnap.id,
+          record: data,
+          updatedAt: data.updatedAt,
+        });
+      }
+
+      const pct =
+        estimatedTotal > 0
+          ? Math.min(82, Math.round((entries.length / estimatedTotal) * 80))
+          : 45;
+      if (onProgress) {
+        onProgress(
+          `Đang tải dữ liệu kiểm tra trùng: ${entries.length.toLocaleString('vi-VN')}${
+            estimatedTotal > 0 ? `/${estimatedTotal.toLocaleString('vi-VN')}` : ''
+          } hồ sơ...`,
+          pct
+        );
+      }
+
+      lastDoc = snap.docs[snap.docs.length - 1];
+      if (snap.docs.length < PAGE_SIZE) break;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    if (onProgress) {
+      onProgress('Đang phân tích và đối chiếu dữ liệu trùng lặp...', 90);
+    }
+
+    const bySoVaoSo = new Map<string, CloudCertificateEntry[]>();
+    const byNameDob = new Map<string, CloudCertificateEntry[]>();
+    const bySoHieuNoiBo = new Map<string, CloudCertificateEntry[]>();
+    const byMssv = new Map<string, CloudCertificateEntry[]>();
+
+    const invalidTokens = new Set(['', '-', '—', 'N/A', 'NA', 'NULL', 'NONE']);
+
+    for (const entry of entries) {
+      const r = entry.record;
+
+      const soVaoSoKey = normalizeDuplicateText(r.soVaoSoGoc || '');
+      if (!invalidTokens.has(soVaoSoKey)) {
+        const list = bySoVaoSo.get(soVaoSoKey) || [];
+        list.push(entry);
+        bySoVaoSo.set(soVaoSoKey, list);
+      }
+
+      const nameKey = normalizeDuplicateText(r.hoVaTen || '');
+      const dobKey = normalizeDuplicateDate(r.ngaySinh || '');
+      if (
+        nameKey &&
+        !nameKey.startsWith('SINH VIEN ') &&
+        !invalidTokens.has(dobKey)
+      ) {
+        const combinedKey = `${nameKey}|${dobKey}`;
+        const list = byNameDob.get(combinedKey) || [];
+        list.push(entry);
+        byNameDob.set(combinedKey, list);
+      }
+
+      const soHieuKey = normalizeDuplicateText(r.soHieuChungChi || '');
+      if (!invalidTokens.has(soHieuKey)) {
+        const list = bySoHieuNoiBo.get(soHieuKey) || [];
+        list.push(entry);
+        bySoHieuNoiBo.set(soHieuKey, list);
+      }
+
+      const mssvKey = normalizeDuplicateText(r.mssv || '');
+      if (!invalidTokens.has(mssvKey)) {
+        const list = byMssv.get(mssvKey) || [];
+        list.push(entry);
+        byMssv.set(mssvKey, list);
+      }
+    }
+
+    // Gom nhóm trùng theo tập docIds giống nhau để gộp các lý do trùng cho gọn
+    const mergedByDocSet = new Map<
+      string,
+      {
+        reasons: Set<string>;
+        summaries: Set<string>;
+        entries: CloudCertificateEntry[];
+      }
+    >();
+
+    const registerBucket = (
+      bucket: Map<string, CloudCertificateEntry[]>,
+      reasonLabel: string,
+      summaryBuilder: (key: string, groupEntries: CloudCertificateEntry[]) => string
+    ) => {
+      for (const [key, list] of bucket.entries()) {
+        if (list.length < 2) continue;
+        const uniqueEntriesMap = new Map<string, CloudCertificateEntry>();
+        for (const item of list) {
+          uniqueEntriesMap.set(item.docId, item);
+        }
+        const uniqueEntries = Array.from(uniqueEntriesMap.values());
+        if (uniqueEntries.length < 2) continue;
+
+        const signature = uniqueEntries
+          .map((e) => e.docId)
+          .sort()
+          .join('|');
+        const existing = mergedByDocSet.get(signature);
+        const summary = summaryBuilder(key, uniqueEntries);
+        if (existing) {
+          existing.reasons.add(reasonLabel);
+          existing.summaries.add(summary);
+        } else {
+          mergedByDocSet.set(signature, {
+            reasons: new Set([reasonLabel]),
+            summaries: new Set([summary]),
+            entries: uniqueEntries,
+          });
+        }
+      }
+    };
+
+    registerBucket(
+      bySoVaoSo,
+      'Trùng Số lưu vào sổ gốc',
+      (_k, groupEntries) => `Số vào sổ gốc: ${groupEntries[0].record.soVaoSoGoc}`
+    );
+    registerBucket(
+      byNameDob,
+      'Trùng Họ tên & Ngày sinh',
+      (_k, groupEntries) =>
+        `${groupEntries[0].record.hoVaTen} (${groupEntries[0].record.ngaySinh})`
+    );
+    registerBucket(
+      bySoHieuNoiBo,
+      'Trùng mã văn bằng nội bộ',
+      () => 'Cùng mã định danh văn bằng nội bộ'
+    );
+    registerBucket(
+      byMssv,
+      'Trùng MSSV',
+      (_k, groupEntries) => `MSSV: ${groupEntries[0].record.mssv}`
+    );
+
+    const groups: DuplicateGroup[] = [];
+    let idx = 0;
+    for (const [signature, item] of mergedByDocSet.entries()) {
+      const sortedEntries = [...item.entries].sort((a, b) => {
+        const diff = scoreRecordCompleteness(b) - scoreRecordCompleteness(a);
+        if (diff !== 0) return diff;
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      });
+
+      groups.push({
+        groupId: `dup_${idx++}_${signature.slice(0, 24)}`,
+        reasons: Array.from(item.reasons),
+        matchSummary: Array.from(item.summaries).join(' • '),
+        recommendedKeepDocId: sortedEntries[0].docId,
+        entries: sortedEntries,
+      });
+    }
+
+    if (onProgress) {
+      onProgress(
+        `Hoàn tất quét ${entries.length.toLocaleString('vi-VN')} hồ sơ — Phát hiện ${groups.length} nhóm trùng.`,
+        100
+      );
+    }
+
+    return {
+      success: true,
+      totalScanned: entries.length,
+      groups,
+    };
+  } catch (err: unknown) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const isPermError =
+      rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('insufficient');
+    return {
+      success: false,
+      totalScanned: 0,
+      groups: [],
+      error: isPermError
+        ? 'Tài khoản Firebase chưa có quyền đọc danh sách để kiểm tra trùng. Vui lòng đăng nhập Google Admin.'
+        : rawMsg,
+    };
+  }
+}
+
+/**
+ * Xóa hàng loạt nhiều chứng chỉ trùng lặp theo danh sách docId trên Cloud Firestore
+ */
+export async function deleteMultipleCertificatesFromCloud(
+  docIds: string[],
+  onProgress?: (message: string, percent: number) => void
+): Promise<{ success: boolean; deletedCount: number; totalInCloud: number; error?: string }> {
+  const uniqueDocIds = Array.from(new Set(docIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueDocIds.length === 0) {
+    return { success: false, deletedCount: 0, totalInCloud: 0, error: 'Chưa chọn bản ghi nào để xóa.' };
+  }
+  if (hasFirestoreWriteQuotaExceeded()) {
+    return { success: false, deletedCount: 0, totalInCloud: 0, error: QUOTA_EXCEEDED_VI_MESSAGE };
+  }
+
+  try {
+    const BATCH_SIZE = 450;
+    const CONCURRENCY = 4;
+    const batches: { batch: ReturnType<typeof writeBatch>; count: number }[] = [];
+
+    for (let i = 0; i < uniqueDocIds.length; i += BATCH_SIZE) {
+      const chunk = uniqueDocIds.slice(i, i + BATCH_SIZE);
+      const batch = writeBatch(db);
+      for (const id of chunk) {
+        batch.delete(doc(db, COLLECTION_CERTIFICATES, id));
+      }
+      batches.push({ batch, count: chunk.length });
+    }
+
+    let deleted = 0;
+    for (let i = 0; i < batches.length; i += CONCURRENCY) {
+      const group = batches.slice(i, i + CONCURRENCY);
+      await runWriteWithQuotaGuard(
+        () => Promise.all(group.map((g) => g.batch.commit())),
+        15000
+      );
+      deleted += group.reduce((sum, g) => sum + g.count, 0);
+      const pct = Math.min(92, Math.round((deleted / uniqueDocIds.length) * 90));
+      if (onProgress) {
+        onProgress(
+          `Đang xóa bản ghi trùng: ${deleted.toLocaleString('vi-VN')}/${uniqueDocIds.length.toLocaleString('vi-VN')}...`,
+          pct
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    const existingMeta = await fetchCloudSyncStatus();
+    let totalInCloud = Math.max(0, (existingMeta?.totalRecords || 0) - deleted);
+    try {
+      totalInCloud = await countCertificatesOnCloud();
+    } catch {
+      // keep fallback count
+    }
+
+    const updatedStatus: SyncStatus = {
+      source: existingMeta?.source || 'local_excel',
+      totalRecords: totalInCloud,
+      lastUpdated: new Date().toLocaleString('vi-VN'),
+      fileCount: existingMeta?.fileCount || 0,
+      fileNames: existingMeta?.fileNames || [],
+    };
+    await runWriteWithQuotaGuard(
+      () => setDoc(doc(db, COLLECTION_META, DOC_STATUS), updatedStatus, { merge: true }),
+      8000
+    );
+
+    if (onProgress) {
+      onProgress(`Đã xóa ${deleted.toLocaleString('vi-VN')} bản ghi trùng lặp khỏi Cloud!`, 100);
+    }
+
+    return { success: true, deletedCount: deleted, totalInCloud };
+  } catch (err: unknown) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreWriteQuotaExceeded();
+      return { success: false, deletedCount: 0, totalInCloud: 0, error: QUOTA_EXCEEDED_VI_MESSAGE };
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const isPermError =
+      rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('insufficient');
+    return {
+      success: false,
+      deletedCount: 0,
+      totalInCloud: 0,
+      error: isPermError
+        ? 'Bạn cần đăng nhập tài khoản Cán bộ Quản trị (Firebase Auth) để xóa dữ liệu trên Cloud.'
         : rawMsg,
     };
   }

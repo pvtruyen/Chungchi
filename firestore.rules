@@ -117,7 +117,7 @@ service cloud.firestore {
     // Cán bộ quản trị (Admin) mới được duyệt danh sách (list), thêm/sửa/cộng dồn (write) và xóa (delete).
     match /gdqp_certificates/{mssv} {
       allow get: if isValidId(mssv);
-      allow list: if isBootstrappedAdmin() && resource.data.mssv >= '';
+      allow list: if isBootstrappedAdmin() && (resource.data.mssv >= '' || resource.data.fileName >= '');
       allow create, update: if isAdmin() && isValidId(mssv) && isValidCertificate(incoming());
       allow delete: if isAdmin() && isValidId(mssv);
     }

@@ -51,7 +51,7 @@ service cloud.firestore {
     // 1. Chứng chỉ: Khách chỉ được get từng MSSV; Admin được list, create, update, delete
     match /gdqp_certificates/{mssv} {
       allow get: if isValidId(mssv);
-      allow list: if isBootstrappedAdmin() && resource.data.mssv >= '';
+      allow list: if isBootstrappedAdmin() && (resource.data.mssv >= '' || resource.data.fileName >= '');
       allow create, update: if isAdmin() && isValidId(mssv);
       allow delete: if isAdmin() && isValidId(mssv);
     }
