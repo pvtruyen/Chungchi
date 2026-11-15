@@ -7,9 +7,7 @@ import {
   GraduationCap,
   Building2,
   CheckCircle2,
-  Shield,
   Info,
-  Tag,
   MapPin,
   Users,
   Briefcase,
@@ -155,35 +153,7 @@ export const StudentDetailCard: React.FC<StudentDetailCardProps> = ({ record }) 
           </div>
         </div>
 
-        {/* 8. Xếp loại kết quả */}
-        <div className="bg-slate-50/80 rounded-2xl p-4 border border-slate-200/70 hover:bg-blue-50/30 transition-colors">
-          <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1 flex items-center gap-1.5">
-            <Tag className="w-4 h-4 text-[#00529C]" />
-            Xếp loại / Điểm thi
-          </div>
-          <div className="text-lg font-bold text-[#004B8D]">
-            {record.xepLoai || 'Đạt yêu cầu'}
-          </div>
-          <div className="text-xs text-slate-500 mt-1">
-            Kết quả học tập GDQP&amp;AN
-          </div>
-        </div>
-
-        {/* 9. Số hiệu văn bằng */}
-        <div className="bg-blue-50/80 rounded-2xl p-4 border border-blue-200 hover:bg-blue-50 transition-colors">
-          <div className="text-xs font-semibold text-[#003B73] uppercase tracking-wider mb-1 flex items-center gap-1.5">
-            <Shield className="w-4 h-4 text-[#00529C]" />
-            Số hiệu chứng chỉ
-          </div>
-          <div className="text-lg font-mono font-black text-[#002855] tracking-wider">
-            {record.soHieuChungChi}
-          </div>
-          <div className="text-xs text-[#00529C] mt-1">
-            Số phôi in trực tiếp trên chứng chỉ
-          </div>
-        </div>
-
-        {/* 10. Số lưu vào sổ gốc */}
+        {/* 8. Số lưu vào sổ gốc */}
         <div className="bg-amber-50/70 rounded-2xl p-4 border border-amber-200 hover:bg-amber-50 transition-colors">
           <div className="text-xs font-semibold text-amber-900 uppercase tracking-wider mb-1 flex items-center gap-1.5">
             <Bookmark className="w-4 h-4 text-amber-600" />

@@ -180,8 +180,6 @@ export const SearchHistoryModal: React.FC<SearchHistoryModalProps> = ({
       DanToc: item.danToc || '',
       Khoa: item.khoaHoc || '',
       NganhDaoTao: item.nganhDaoTao || '',
-      XepLoai: item.xepLoai || '',
-      SoHieuVanBang: item.soHieuChungChi,
       SoLuuVaoSoGoc: item.soVaoSoGoc,
       NgayCap_DotHoc: item.ngayCap,
       TenChungChi: item.tenChungChi || 'Chứng chỉ Giáo dục Quốc phòng và An ninh',
@@ -204,7 +202,6 @@ export const SearchHistoryModal: React.FC<SearchHistoryModalProps> = ({
       item.mssv.toLowerCase().includes(cleanFilter) ||
       item.hoVaTen.toLowerCase().includes(cleanFilter) ||
       String(item.stt).includes(cleanFilter) ||
-      item.soHieuChungChi.toLowerCase().includes(cleanFilter) ||
       item.soVaoSoGoc.toLowerCase().includes(cleanFilter);
 
     if (!matchText) return false;
@@ -341,7 +338,7 @@ export const SearchHistoryModal: React.FC<SearchHistoryModalProps> = ({
                 type="text"
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
-                placeholder="Lọc nhanh theo MSSV, Họ tên, Số hiệu, Số lưu sổ gốc..."
+                placeholder="Lọc nhanh theo MSSV, Họ tên, Số lưu sổ gốc..."
                 className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-[#00529C]"
               />
             </div>
@@ -400,8 +397,8 @@ export const SearchHistoryModal: React.FC<SearchHistoryModalProps> = ({
                     <tr className="bg-[#002855] text-white font-bold">
                       <th className="p-3 border-b border-blue-900 w-20">STT</th>
                       <th className="p-3 border-b border-blue-900">SINH VIÊN &amp; NƠI SINH</th>
-                      <th className="p-3 border-b border-blue-900">KHÓA, NGÀNH &amp; XẾP LOẠI</th>
-                      <th className="p-3 border-b border-blue-900">SỐ LƯU SỔ GỐC / SỐ HIỆU</th>
+                      <th className="p-3 border-b border-blue-900">KHÓA &amp; NGÀNH ĐÀO TẠO</th>
+                      <th className="p-3 border-b border-blue-900">SỐ LƯU VÀO SỔ GỐC</th>
                       <th className="p-3 border-b border-blue-900">THỜI GIAN</th>
                       <th className="p-3 border-b border-blue-900 text-center">TRẠNG THÁI</th>
                       <th className="p-3 border-b border-blue-900 text-right w-12">XÓA</th>
@@ -456,11 +453,6 @@ export const SearchHistoryModal: React.FC<SearchHistoryModalProps> = ({
                           </div>
                           <div className="flex items-center gap-1 text-[11px] text-slate-500 mt-0.5">
                             {item.khoaHoc && <span>{item.khoaHoc}</span>}
-                            {item.xepLoai && (
-                              <span className="font-semibold text-[#004B8D] bg-blue-50 px-1 rounded border border-blue-200">
-                                {item.xepLoai}
-                              </span>
-                            )}
                             {item.ngayCap && (
                               <span className="font-mono text-slate-600">• {item.ngayCap}</span>
                             )}
@@ -470,9 +462,6 @@ export const SearchHistoryModal: React.FC<SearchHistoryModalProps> = ({
                         <td className="p-3 align-middle font-mono text-[11px]">
                           <div className="text-amber-800 font-bold">
                             Sổ gốc: {item.soVaoSoGoc}
-                          </div>
-                          <div className="text-[#004B8D] font-semibold">
-                            Số hiệu: {item.soHieuChungChi}
                           </div>
                         </td>
 

@@ -444,7 +444,7 @@ git push -u origin main`;
                     <tr className="bg-blue-50/40">
                       <td className="p-3 font-bold text-[#003B73]">Số hiệu văn bằng</td>
                       <td className="p-3 font-mono text-[11px]">Số hiệu chứng chỉ, Số hiệu, Số văn bằng</td>
-                      <td className="p-3 font-semibold text-[#004B8D]">Hiển thị nổi bật cỡ lớn cho Cán bộ</td>
+                      <td className="p-3 font-semibold text-slate-600">Lưu trữ nội bộ (ẩn trên giao diện tra cứu để bảo mật)</td>
                     </tr>
                     <tr>
                       <td className="p-3 font-semibold">Mã số sinh viên (MSSV)</td>
@@ -454,14 +454,14 @@ git push -u origin main`;
                     <tr>
                       <td className="p-3 font-semibold">Họ và tên người học</td>
                       <td className="p-3 font-mono text-[11px]">Họ và tên người học, Họ tên, Họ lót + Tên</td>
-                      <td className="p-3 text-slate-500">Tự ghép cột Họ đệm &amp; Tên nếu tách cột</td>
+                      <td className="p-3 text-slate-500">Hiển thị nổi bật trên khung lớn &amp; tự ghép cột nếu tách</td>
                     </tr>
                     <tr>
                       <td className="p-3 font-semibold">Thông tin bổ sung khác</td>
                       <td className="p-3 font-mono text-[11px]">
-                        Ngày sinh, Nơi sinh, Giới tính, Dân tộc, Khóa học, Ngành đào tạo, Xếp loại, Ngày cấp
+                        Ngày sinh, Nơi sinh, Giới tính, Dân tộc, Khóa học, Ngành đào tạo, Ngày cấp
                       </td>
-                      <td className="p-3 text-slate-500">Hiển thị đầy đủ trong phiếu đối chiếu</td>
+                      <td className="p-3 text-slate-500">Hiển thị đầy đủ trong phiếu đối chiếu (riêng Xếp loại được ẩn bảo mật)</td>
                     </tr>
                   </tbody>
                 </table>

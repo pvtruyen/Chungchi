@@ -342,7 +342,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
 
       if (totalAddedAllFiles === 0) {
         throw new Error(
-          'Không tìm thấy bản ghi chứng chỉ hợp lệ nào trong các file được tải lên. Hãy kiểm tra cột MSSV, Họ tên, Số hiệu, Số vào sổ.'
+          'Không tìm thấy bản ghi chứng chỉ hợp lệ nào trong các file được tải lên. Hãy kiểm tra cột MSSV, Họ tên, Số vào sổ.'
         );
       }
 
@@ -937,8 +937,8 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         <tr>
                           <th className="py-2.5 px-3 font-bold">MSSV</th>
                           <th className="py-2.5 px-3 font-bold">Họ và tên</th>
+                          <th className="py-2.5 px-3 font-bold">Ngày sinh</th>
                           <th className="py-2.5 px-3 font-bold">Số lưu vào sổ gốc</th>
-                          <th className="py-2.5 px-3 font-bold">Số hiệu văn bằng</th>
                           <th className="py-2.5 px-3 font-bold text-right">Thao tác</th>
                         </tr>
                       </thead>
@@ -966,11 +966,11 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                               <td className="py-2.5 px-3 font-semibold text-slate-800">
                                 {rec.hoVaTen}
                               </td>
+                              <td className="py-2.5 px-3 font-mono text-slate-600">
+                                {rec.ngaySinh || '—'}
+                              </td>
                               <td className="py-2.5 px-3 font-mono font-bold text-amber-700">
                                 {rec.soVaoSoGoc || '—'}
-                              </td>
-                              <td className="py-2.5 px-3 font-mono font-semibold text-[#004B8D]">
-                                {rec.soHieuChungChi || '—'}
                               </td>
                               <td className="py-2.5 px-3 text-right">
                                 <button

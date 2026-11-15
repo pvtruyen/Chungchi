@@ -420,9 +420,6 @@ export default function App() {
                     <span className="bg-amber-50 text-amber-800 border border-amber-200 px-2.5 py-1 rounded-lg font-bold">
                       Sổ gốc: {rec.soVaoSoGoc || '—'}
                     </span>
-                    <span className="bg-blue-50 text-[#004B8D] border border-blue-200 px-2.5 py-1 rounded-lg font-bold">
-                      Số hiệu: {rec.soHieuChungChi || '—'}
-                    </span>
                   </div>
                 </button>
               ))}
@@ -482,11 +479,11 @@ export default function App() {
                   2
                 </div>
                 <h4 className="font-bold text-slate-900 text-base mb-1.5">
-                  Đối Chiếu 02 Số Pháp Lý
+                  Đối Chiếu Sổ Gốc &amp; Nhân Thân
                 </h4>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Màn hình làm nổi bật <strong className="text-amber-700">SỐ LƯU VÀO SỔ GỐC</strong> và{' '}
-                  <strong className="text-[#004B8D]">SỐ HIỆU VĂN BẰNG</strong> cùng đầy đủ thông tin chứng chỉ của người học.
+                  Màn hình làm nổi bật <strong className="text-amber-700">SỐ LƯU VÀO SỔ GỐC</strong> cùng{' '}
+                  <strong className="text-[#004B8D]">HỌ VÀ TÊN, NGÀY THÁNG NĂM SINH</strong> người nhận văn bằng để đối chiếu chính xác.
                 </p>
               </div>
 
@@ -499,8 +496,9 @@ export default function App() {
                   Cấp Phát Chính Xác
                 </h4>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Đọc <strong className="text-amber-700">Số lưu vào sổ gốc</strong> và{' '}
-                  <strong className="text-[#004B8D]">Số hiệu văn bằng</strong> cho cán bộ đối chiếu và bàn giao chứng chỉ trong vài giây.
+                  Đọc <strong className="text-amber-700">Số lưu vào sổ gốc</strong>,{' '}
+                  <strong className="text-[#004B8D]">Họ và tên</strong> và{' '}
+                  <strong className="text-[#004B8D]">Ngày sinh</strong> cho cán bộ đối chiếu và bàn giao chứng chỉ trong vài giây.
                 </p>
               </div>
             </div>

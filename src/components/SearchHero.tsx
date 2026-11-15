@@ -55,8 +55,8 @@ export const SearchHero: React.FC<SearchHeroProps> = ({
         <p className="text-blue-100 text-xs sm:text-sm md:text-base max-w-2xl mx-auto mb-6 leading-relaxed">
           Nhập <strong className="text-amber-300 font-bold">Mã số sinh viên (MSSV)</strong> hoặc{' '}
           <strong className="text-amber-300 font-bold">Họ và tên</strong> để nhận ngay{' '}
-          <strong className="text-amber-300 font-bold">Số lưu vào sổ gốc</strong> và{' '}
-          <strong className="text-sky-200 font-bold">Số hiệu văn bằng</strong> đối chiếu cấp phát.
+          <strong className="text-amber-300 font-bold">Số lưu vào sổ gốc</strong> cùng{' '}
+          <strong className="text-sky-200 font-bold">Họ và tên, Ngày tháng năm sinh</strong> đối chiếu cấp phát.
         </p>
 
         {/* Search Input Box */}
