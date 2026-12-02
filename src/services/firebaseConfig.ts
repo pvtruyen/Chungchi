@@ -1,7 +1,18 @@
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import { getAuth, Auth } from 'firebase/auth';
-import { getFirestore, Firestore, doc, getDocFromServer, terminate } from 'firebase/firestore';
+import {
+  initializeFirestore,
+  getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  persistentSingleTabManager,
+  Firestore,
+  doc,
+  getDocFromServer,
+  terminate,
+} from 'firebase/firestore';
 import appletFirebaseConfig from '../../firebase-applet-config.json';
+import { SyncStatus } from '../types/certificate';
 
 export interface FirebaseWebConfig {
   apiKey: string;
@@ -17,11 +28,14 @@ export interface FirestoreConnectionDiagnostics {
   ok: boolean;
   projectId: string;
   databaseId: string;
+  syncStatus?: SyncStatus | null;
+  serverUnchanged?: boolean;
   errorCode?: string;
   errorMessage?: string;
 }
 
 const CUSTOM_FIREBASE_CONFIG_KEY = 'gdqp_custom_firebase_config_v1';
+const SERVER_VERSION_SIG_KEY_PREFIX = 'gdqp_server_version_sig_v1_';
 
 /**
  * Mẫu cấu hình trống để tham khảo khi triển khai lên dự án Firebase khác
@@ -161,12 +175,81 @@ export function formatVercelEnvVars(cfg: FirebaseWebConfig): string {
   return lines.join('\n');
 }
 
+let sessionServerUnchanged = false;
+
+function getVersionStorageKey(): string {
+  return `${SERVER_VERSION_SIG_KEY_PREFIX}${firebaseConfig.projectId || 'default'}_${firebaseConfig.firestoreDatabaseId || 'default'}`;
+}
+
+export function buildSyncStatusSignature(status: SyncStatus | null | undefined): string {
+  if (!status) return '';
+  return `${status.source}|${status.totalRecords}|${status.lastUpdated}|${status.fileCount || 0}`;
+}
+
+export function updateLocalServerVersionSignature(
+  status: SyncStatus | null | undefined,
+  markUnchanged: boolean = true
+): void {
+  const sig = buildSyncStatusSignature(status);
+  if (!sig) return;
+  try {
+    localStorage.setItem(getVersionStorageKey(), sig);
+  } catch {
+    // ignore
+  }
+  sessionServerUnchanged = markUnchanged;
+}
+
+export function invalidateLocalServerVersionCache(): void {
+  sessionServerUnchanged = false;
+  try {
+    localStorage.removeItem(getVersionStorageKey());
+  } catch {
+    // ignore
+  }
+}
+
+export function isServerDataUnchanged(): boolean {
+  return sessionServerUnchanged;
+}
+
+/**
+ * Khởi tạo Firestore với Offline Persistence (persistentLocalCache + IndexedDB đa tab)
+ * giúp giữ dữ liệu tra cứu trên trình duyệt và giảm lượt đọc server khi dữ liệu chưa thay đổi.
+ */
+function initFirestoreWithPersistence(targetApp: FirebaseApp, databaseId?: string): Firestore {
+  const dbIdArg = databaseId || undefined;
+  try {
+    return initializeFirestore(
+      targetApp,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      dbIdArg
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        targetApp,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentSingleTabManager({ forceOwnership: false }),
+          }),
+        },
+        dbIdArg
+      );
+    } catch {
+      return dbIdArg ? getFirestore(targetApp, dbIdArg) : getFirestore(targetApp);
+    }
+  }
+}
+
 export let firebaseConfig: FirebaseWebConfig = resolveInitialConfig();
 export let app: FirebaseApp = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 export let auth: Auth = getAuth(app);
-export let db: Firestore = firebaseConfig.firestoreDatabaseId
-  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-  : getFirestore(app);
+export let db: Firestore = initFirestoreWithPersistence(app, firebaseConfig.firestoreDatabaseId);
 
 export function getCurrentDbQuotaKey(): string {
   const todayUtc = new Date().toISOString().slice(0, 10);
@@ -183,9 +266,7 @@ export async function resetFirestoreWriteStream(): Promise<void> {
   } catch (err) {
     console.warn('Không thể terminate Firestore instance cũ:', err);
   }
-  db = firebaseConfig.firestoreDatabaseId
-    ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-    : getFirestore(app);
+  db = initFirestoreWithPersistence(app, firebaseConfig.firestoreDatabaseId);
 }
 
 /**
@@ -195,12 +276,11 @@ export function saveAndReconnectFirebase(config: FirebaseWebConfig): boolean {
   try {
     localStorage.setItem(CUSTOM_FIREBASE_CONFIG_KEY, JSON.stringify(config));
     firebaseConfig = config;
+    sessionServerUnchanged = false;
     const customAppName = `ctu_custom_${Date.now()}`;
     app = initializeApp(config, customAppName);
     auth = getAuth(app);
-    db = config.firestoreDatabaseId
-      ? getFirestore(app, config.firestoreDatabaseId)
-      : getFirestore(app);
+    db = initFirestoreWithPersistence(app, config.firestoreDatabaseId);
     return true;
   } catch (err) {
     console.error('Lỗi khởi tạo Firebase từ cấu hình mới:', err);
@@ -218,11 +298,10 @@ export function resetToDefaultFirebaseConfig(): void {
     // ignore
   }
   firebaseConfig = resolveInitialConfig();
+  sessionServerUnchanged = false;
   app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
   auth = getAuth(app);
-  db = firebaseConfig.firestoreDatabaseId
-    ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-    : getFirestore(app);
+  db = initFirestoreWithPersistence(app, firebaseConfig.firestoreDatabaseId);
 }
 
 /**
@@ -244,20 +323,52 @@ export async function testFirestoreConnectionDetailed(): Promise<FirestoreConnec
   }
 
   try {
-    await getDocFromServer(doc(db, 'gdqp_meta', 'status'));
-    return { ok: true, projectId, databaseId };
+    const snap = await getDocFromServer(doc(db, 'gdqp_meta', 'status'));
+    let parsedStatus: SyncStatus | null = null;
+    if (snap.exists()) {
+      const raw = snap.data() as Partial<SyncStatus> & { source?: string };
+      parsedStatus = {
+        source: raw.source === 'demo_data' ? 'demo_data' : 'local_excel',
+        totalRecords: Number(raw.totalRecords || 0),
+        lastUpdated: String(raw.lastUpdated || new Date().toLocaleDateString('vi-VN')),
+        fileCount: Number(raw.fileCount || 0),
+        fileNames: Array.isArray(raw.fileNames) ? raw.fileNames : [],
+      };
+      const newSig = buildSyncStatusSignature(parsedStatus);
+      let prevSig = '';
+      try {
+        prevSig = localStorage.getItem(getVersionStorageKey()) || '';
+      } catch {
+        prevSig = '';
+      }
+      sessionServerUnchanged = Boolean(prevSig && prevSig === newSig);
+      updateLocalServerVersionSignature(parsedStatus, sessionServerUnchanged);
+    }
+
+    return {
+      ok: true,
+      projectId,
+      databaseId,
+      syncStatus: parsedStatus,
+      serverUnchanged: sessionServerUnchanged,
+    };
   } catch (error: unknown) {
     const code = (error as { code?: string } | null)?.code || '';
     const rawMsg = error instanceof Error ? error.message : String(error);
     const lower = `${code} ${rawMsg}`.toLowerCase();
 
+    // Nếu mất mạng / client offline nhưng đã có cache trước đó, cho phép dùng Offline Persistence
+    if (lower.includes('offline') || lower.includes('unavailable')) {
+      sessionServerUnchanged = true;
+    }
+
     let friendlyMsg = rawMsg;
     if (lower.includes('permission-denied') || lower.includes('insufficient')) {
       friendlyMsg = `Firestore Rules trên dự án [${projectId}] đang chặn quyền đọc (permission-denied). Hãy cập nhật và Publish bộ Firestore Rules chuẩn trong Hướng dẫn.`;
-    } else if (lower.includes('not-found') || lower.includes('database') && lower.includes('not found')) {
+    } else if (lower.includes('not-found') || (lower.includes('database') && lower.includes('not found'))) {
       friendlyMsg = `Không tìm thấy Firestore Database "${databaseId}" trên dự án [${projectId}]. Nếu dùng dự án Firebase riêng, hãy xóa biến VITE_FIREBASE_DATABASE_ID (để mặc định "(default)").`;
     } else if (lower.includes('offline') || lower.includes('unavailable') || lower.includes('network')) {
-      friendlyMsg = `Không thể kết nối tới Cloud Firestore [${projectId} / ${databaseId}] (mất mạng, tường lửa chặn firestore.googleapis.com hoặc sai cấu hình dự án).`;
+      friendlyMsg = `Không thể kết nối tới Cloud Firestore [${projectId} / ${databaseId}] (đang dùng bộ nhớ đệm Offline nếu đã lưu trước đó).`;
     } else if (lower.includes('api-key') || lower.includes('invalid-argument')) {
       friendlyMsg = `Thông số firebaseConfig (${projectId}) chưa chính xác hoặc API Key bị giới hạn HTTP Referrer.`;
     }

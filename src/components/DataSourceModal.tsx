@@ -22,7 +22,10 @@ import {
   Copy,
   Check,
   Activity,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
+import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { SyncStatus, CertificateRecord } from '../types/certificate';
 import {
   googleSignInAdmin,
@@ -46,7 +49,7 @@ import { updateAdminPassword, revokeAdminSession } from '../services/adminAuthSe
 import {
   appendRecordsToCloud,
   clearAllCertificatesFromCloud,
-  fetchCertificatesForAdmin,
+  fetchCertificatesPageForAdmin,
   deleteRecordFromCloud,
   fetchFileCountsFromCloud,
   deleteRecordsByFileNameFromCloud,
@@ -120,6 +123,16 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   const [manageSearchMssv, setManageSearchMssv] = useState('');
   const [cloudRecords, setCloudRecords] = useState<CertificateRecord[]>([]);
   const [isLoadingCloudList, setIsLoadingCloudList] = useState(false);
+  const [managePageSize, setManagePageSize] = useState<20 | 50>(20);
+  const [managePage, setManagePage] = useState(1);
+  const [manageCursorStack, setManageCursorStack] = useState<
+    (QueryDocumentSnapshot<DocumentData> | null)[]
+  >([null]);
+  const [manageNextCursor, setManageNextCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(
+    null
+  );
+  const [manageHasMore, setManageHasMore] = useState(false);
+  const [manageFromCache, setManageFromCache] = useState(false);
   const [fileCounts, setFileCounts] = useState<Record<string, number>>({});
   const [isLoadingFileCounts, setIsLoadingFileCounts] = useState(false);
   const [isScanningDuplicates, setIsScanningDuplicates] = useState(false);
@@ -156,21 +169,34 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   const parsedFirebasePreview = parseFirebaseConfigText(firebaseSnippetInput);
   const isCustomFirebaseActive = isUsingCustomFirebaseConfig();
 
-  const loadFileCounts = async () => {
+  const loadFileCounts = async (forceCloud: boolean = false) => {
     const files = syncStatus.fileNames || [];
     const localCounts = getLocalFileRecordCounts();
+    const cacheKey = `gdqp_cached_file_counts_v1_${firebaseConfig.projectId || 'default'}`;
+
+    let cachedCloudCounts: Record<string, number> = {};
+    try {
+      const raw = localStorage.getItem(cacheKey);
+      if (raw) cachedCloudCounts = JSON.parse(raw) as Record<string, number>;
+    } catch {
+      cachedCloudCounts = {};
+    }
+
     if (files.length === 0) {
       setFileCounts({});
       return;
     }
-    if (!auth.currentUser) {
-      setFileCounts(localCounts);
+
+    const baseMerged: Record<string, number> = { ...cachedCloudCounts, ...localCounts };
+    if (!forceCloud || !auth.currentUser) {
+      setFileCounts(baseMerged);
       return;
     }
+
     setIsLoadingFileCounts(true);
     try {
       const cloudCounts = await fetchFileCountsFromCloud(files);
-      const merged: Record<string, number> = { ...localCounts };
+      const merged: Record<string, number> = { ...baseMerged };
       for (const fn of files) {
         const key = fn.trim();
         if (typeof cloudCounts[key] === 'number' && cloudCounts[key] >= 0) {
@@ -178,23 +204,54 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
         }
       }
       setFileCounts(merged);
+      try {
+        localStorage.setItem(cacheKey, JSON.stringify(merged));
+      } catch {
+        // ignore
+      }
     } catch {
-      setFileCounts(localCounts);
+      setFileCounts(baseMerged);
     } finally {
       setIsLoadingFileCounts(false);
     }
   };
 
-  const loadCloudRecordsList = async (prefix: string = manageSearchMssv) => {
+  const loadCloudRecordsPage = async (opts?: {
+    prefix?: string;
+    pageSize?: 20 | 50;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    page?: number;
+    cursorStack?: (QueryDocumentSnapshot<DocumentData> | null)[];
+    forceServer?: boolean;
+  }) => {
     if (!auth.currentUser) {
       setCloudRecords([]);
+      setManageHasMore(false);
+      setManageNextCursor(null);
       return;
     }
+    const prefix = opts?.prefix ?? manageSearchMssv;
+    const size = opts?.pageSize ?? managePageSize;
+    const cursor = opts?.cursor ?? null;
+    const targetPage = opts?.page ?? 1;
+    const nextStack = opts?.cursorStack ?? [null];
+    const forceServer = Boolean(opts?.forceServer);
+
     setIsLoadingCloudList(true);
     setErrorMsg(null);
     try {
-      const list = await fetchCertificatesForAdmin(50, prefix);
-      setCloudRecords(list);
+      const res = await fetchCertificatesPageForAdmin({
+        pageSize: size,
+        mssvPrefix: prefix,
+        cursor,
+        forceServer,
+      });
+      setCloudRecords(res.records);
+      setManageNextCursor(res.lastCursor);
+      setManageHasMore(res.hasMore);
+      setManageFromCache(res.fromCache);
+      setManagePage(targetPage);
+      setManageCursorStack(nextStack);
     } catch (err: unknown) {
       const raw = err instanceof Error ? err.message : String(err);
       if (raw.toLowerCase().includes('permission') || raw.toLowerCase().includes('insufficient')) {
@@ -207,6 +264,41 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
     } finally {
       setIsLoadingCloudList(false);
     }
+  };
+
+  const loadCloudRecordsList = (prefix: string = manageSearchMssv, forceServer: boolean = false) => {
+    return loadCloudRecordsPage({
+      prefix,
+      pageSize: managePageSize,
+      cursor: null,
+      page: 1,
+      cursorStack: [null],
+      forceServer,
+    });
+  };
+
+  const handleManageNextPage = () => {
+    if (!manageHasMore || !manageNextCursor || isLoadingCloudList) return;
+    loadCloudRecordsPage({
+      prefix: manageSearchMssv,
+      pageSize: managePageSize,
+      cursor: manageNextCursor,
+      page: managePage + 1,
+      cursorStack: [...manageCursorStack, manageNextCursor],
+    });
+  };
+
+  const handleManagePrevPage = () => {
+    if (managePage <= 1 || isLoadingCloudList) return;
+    const targetPage = managePage - 1;
+    const prevCursor = manageCursorStack[targetPage - 1] ?? null;
+    loadCloudRecordsPage({
+      prefix: manageSearchMssv,
+      pageSize: managePageSize,
+      cursor: prevCursor,
+      page: targetPage,
+      cursorStack: manageCursorStack.slice(0, targetPage),
+    });
   };
 
   useEffect(() => {
@@ -228,10 +320,10 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
 
   useEffect(() => {
     if (isOpen && (activeTab === 'manage' || activeTab === 'upload')) {
-      loadFileCounts();
+      loadFileCounts(false);
     }
     if (isOpen && activeTab === 'manage' && auth.currentUser) {
-      loadCloudRecordsList(manageSearchMssv);
+      loadCloudRecordsList(manageSearchMssv, false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, activeTab, isLoggedInGoogle, syncStatus.fileNames?.length]);
@@ -1182,7 +1274,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={loadFileCounts}
+                        onClick={() => loadFileCounts(true)}
                         disabled={isLoadingFileCounts}
                         className="text-[11px] font-semibold text-[#004B8D] hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50"
                       >
@@ -1311,7 +1403,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                     {syncStatus.fileNames && syncStatus.fileNames.length > 0 && (
                       <button
                         type="button"
-                        onClick={loadFileCounts}
+                        onClick={() => loadFileCounts(true)}
                         disabled={isLoadingFileCounts}
                         className="inline-flex items-center gap-1 text-[11px] font-bold text-[#004B8D] bg-white hover:bg-blue-50 px-2.5 py-1.5 rounded-lg border border-blue-200 cursor-pointer disabled:opacity-50"
                       >
@@ -1531,16 +1623,50 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                   )}
                 </div>
 
-                {/* SECTION 3: SEARCH BY MSSV & CLEAR ALL */}
+                {/* SECTION 3: SEARCH BY MSSV WITH PAGINATION & CLEAR ALL */}
                 <div className="space-y-3 pt-1">
-                  <div className="text-xs font-bold text-slate-800">
-                    3. Tra cứu &amp; Xóa từng hồ sơ theo MSSV
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-slate-800">
+                      3. Tra cứu &amp; Xóa từng hồ sơ theo MSSV (Phân trang tối ưu)
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px]">
+                      {cloudRecords.length > 0 && (
+                        <span
+                          className={`px-2 py-0.5 rounded-md font-semibold border ${
+                            manageFromCache
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-blue-50 text-[#004B8D] border-blue-200'
+                          }`}
+                        >
+                          {manageFromCache ? 'Đọc từ Cache cục bộ (0 lượt đọc)' : 'Từ Cloud Firestore'}
+                        </span>
+                      )}
+                      <select
+                        value={managePageSize}
+                        onChange={(e) => {
+                          const newSize = Number(e.target.value) === 50 ? 50 : 20;
+                          setManagePageSize(newSize);
+                          loadCloudRecordsPage({
+                            prefix: manageSearchMssv,
+                            pageSize: newSize,
+                            cursor: null,
+                            page: 1,
+                            cursorStack: [null],
+                          });
+                        }}
+                        aria-label="Số dòng mỗi trang"
+                        className="border border-slate-300 rounded-lg px-2 py-1 bg-white font-semibold text-slate-700 cursor-pointer"
+                      >
+                        <option value={20}>20 dòng / trang</option>
+                        <option value={50}>50 dòng / trang</option>
+                      </select>
+                    </div>
                   </div>
 
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
-                      loadCloudRecordsList(manageSearchMssv);
+                      loadCloudRecordsList(manageSearchMssv, true);
                     }}
                     className="flex flex-col sm:flex-row gap-2"
                   >
@@ -1550,7 +1676,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         type="text"
                         value={manageSearchMssv}
                         onChange={(e) => setManageSearchMssv(e.target.value)}
-                        placeholder="Lọc theo đầu MSSV (VD: B210... hoặc để trống xem 50 hồ sơ đầu)"
+                        placeholder={`Lọc theo đầu MSSV (VD: B210... hoặc để trống xem ${managePageSize} hồ sơ/trang)`}
                         className="w-full text-xs py-2.5 pl-9 pr-3 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-[#00529C] font-mono uppercase"
                       />
                     </div>
@@ -1560,7 +1686,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                       className="flex items-center justify-center space-x-1.5 bg-[#004B8D] hover:bg-[#00529C] text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCloudList ? 'animate-spin' : ''}`} />
-                      <span>{isLoadingCloudList ? 'Đang tải...' : 'Tải danh sách'}</span>
+                      <span>{isLoadingCloudList ? 'Đang tải...' : 'Làm mới từ Cloud'}</span>
                     </button>
                   </form>
 
@@ -1580,7 +1706,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                           {isLoadingCloudList ? (
                             <tr>
                               <td colSpan={5} className="py-8 text-center text-slate-400">
-                                Đang tải dữ liệu từ Cloud Firestore...
+                                Đang tải trang {managePage} ({managePageSize} hồ sơ) từ Cloud Firestore...
                               </td>
                             </tr>
                           ) : cloudRecords.length === 0 ? (
@@ -1622,6 +1748,36 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         </tbody>
                       </table>
                     </div>
+
+                    {/* Cursor Pagination Footer (startAfter + limit) */}
+                    {isFirebaseAuthenticated && (cloudRecords.length > 0 || managePage > 1) && (
+                      <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs">
+                        <span className="text-slate-600 font-medium">
+                          Trang <strong className="text-[#002855]">{managePage}</strong> (Hiển thị{' '}
+                          <strong>{cloudRecords.length}</strong> / tối đa {managePageSize} hồ sơ)
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleManagePrevPage}
+                            disabled={managePage <= 1 || isLoadingCloudList}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-700 cursor-pointer disabled:opacity-40"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                            <span>Trang trước</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleManageNextPage}
+                            disabled={!manageHasMore || isLoadingCloudList}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#004B8D] bg-[#004B8D] hover:bg-[#00529C] font-semibold text-white cursor-pointer disabled:opacity-40"
+                          >
+                            <span>Trang sau</span>
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 

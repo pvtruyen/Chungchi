@@ -1,11 +1,13 @@
 import {
   doc,
   getDoc,
+  getDocFromCache,
   setDoc,
   deleteDoc,
   writeBatch,
   collection,
   getDocs,
+  getDocsFromCache,
   getCountFromServer,
   limit,
   query,
@@ -23,6 +25,8 @@ import {
   firebaseConfig,
   getCurrentDbQuotaKey,
   resetFirestoreWriteStream,
+  isServerDataUnchanged,
+  updateLocalServerVersionSignature,
 } from './firebaseConfig';
 import { CertificateRecord, SyncStatus, DataSourceType } from '../types/certificate';
 import { INITIAL_DEMO_RECORDS } from './mockData';
@@ -227,25 +231,54 @@ export function formatFirestoreReadErrorVi(error: unknown): string {
 }
 
 /**
- * Tra cứu 1 chứng chỉ từ Cloud Firestore theo MSSV kèm thông tin chẩn đoán lỗi kết nối
+ * Tra cứu 1 chứng chỉ từ Cloud Firestore theo MSSV kèm bộ nhớ đệm Offline Persistence
+ * (Ưu tiên đọc từ cache cục bộ khi dữ liệu server chưa thay đổi để tiết kiệm lượt đọc)
  */
 export async function fetchRecordFromCloudWithStatus(
-  mssv: string
-): Promise<{ record: CertificateRecord | null; error?: string }> {
+  mssv: string,
+  forceServer: boolean = false
+): Promise<{ record: CertificateRecord | null; fromCache?: boolean; error?: string }> {
   if (!mssv) return { record: null };
   const rawUpper = mssv.trim().toUpperCase();
   const cleanMssv = rawUpper.replace(/[^A-Z0-9_-]/g, '');
   if (!cleanMssv) return { record: null };
 
+  const primaryRef = doc(db, COLLECTION_CERTIFICATES, cleanMssv);
+
+  // 1. Đọc từ cache cục bộ Firestore trước nếu dữ liệu server chưa thay đổi
+  if (!forceServer && isServerDataUnchanged()) {
+    try {
+      const cachedSnap = await getDocFromCache(primaryRef);
+      if (cachedSnap.exists()) {
+        return { record: cachedSnap.data() as CertificateRecord, fromCache: true };
+      }
+      if (rawUpper && rawUpper !== cleanMssv && !rawUpper.includes('/')) {
+        const altCached = await getDocFromCache(doc(db, COLLECTION_CERTIFICATES, rawUpper));
+        if (altCached.exists()) {
+          return { record: altCached.data() as CertificateRecord, fromCache: true };
+        }
+      }
+    } catch {
+      // Cache miss -> fallback sang getDoc bên dưới
+    }
+  }
+
+  // 2. Đọc 1 lần từ server (tự lưu vào persistentLocalCache cho các lần sau)
   try {
-    const snap = await getDoc(doc(db, COLLECTION_CERTIFICATES, cleanMssv));
+    const snap = await getDoc(primaryRef);
     if (snap.exists()) {
-      return { record: snap.data() as CertificateRecord };
+      return {
+        record: snap.data() as CertificateRecord,
+        fromCache: snap.metadata.fromCache,
+      };
     }
     if (rawUpper && rawUpper !== cleanMssv && !rawUpper.includes('/')) {
       const altSnap = await getDoc(doc(db, COLLECTION_CERTIFICATES, rawUpper));
       if (altSnap.exists()) {
-        return { record: altSnap.data() as CertificateRecord };
+        return {
+          record: altSnap.data() as CertificateRecord,
+          fromCache: altSnap.metadata.fromCache,
+        };
       }
     }
     return { record: null };
@@ -264,26 +297,41 @@ export async function fetchRecordFromCloud(mssv: string): Promise<CertificateRec
 }
 
 /**
- * Đọc siêu dữ liệu đồng bộ từ Cloud Firestore kèm chẩn đoán lỗi (phục vụ kiểm tra kết nối Vercel/Web)
+ * Đọc siêu dữ liệu đồng bộ từ Cloud Firestore kèm chẩn đoán lỗi (ưu tiên cache nếu server chưa đổi)
  */
-export async function fetchCloudSyncStatusDetailed(): Promise<{
+export async function fetchCloudSyncStatusDetailed(forceServer: boolean = false): Promise<{
   status: SyncStatus | null;
   error?: string;
 }> {
+  const docRef = doc(db, COLLECTION_META, DOC_STATUS);
+
+  const parseSnap = (raw: Partial<SyncStatus> & { source?: string }): SyncStatus => ({
+    source: raw.source === 'demo_data' ? 'demo_data' : 'local_excel',
+    totalRecords: Number(raw.totalRecords || 0),
+    lastUpdated: String(raw.lastUpdated || new Date().toLocaleDateString('vi-VN')),
+    fileCount: Number(raw.fileCount || 0),
+    fileNames: Array.isArray(raw.fileNames) ? raw.fileNames : [],
+  });
+
+  if (!forceServer && isServerDataUnchanged()) {
+    try {
+      const cachedSnap = await getDocFromCache(docRef);
+      if (cachedSnap.exists()) {
+        return {
+          status: parseSnap(cachedSnap.data() as Partial<SyncStatus> & { source?: string }),
+        };
+      }
+    } catch {
+      // Cache miss -> query below
+    }
+  }
+
   try {
-    const docRef = doc(db, COLLECTION_META, DOC_STATUS);
     const snap = await getDoc(docRef);
     if (snap.exists()) {
-      const raw = snap.data() as Partial<SyncStatus> & { source?: string };
-      return {
-        status: {
-          source: raw.source === 'demo_data' ? 'demo_data' : 'local_excel',
-          totalRecords: Number(raw.totalRecords || 0),
-          lastUpdated: String(raw.lastUpdated || new Date().toLocaleDateString('vi-VN')),
-          fileCount: Number(raw.fileCount || 0),
-          fileNames: Array.isArray(raw.fileNames) ? raw.fileNames : [],
-        },
-      };
+      const parsed = parseSnap(snap.data() as Partial<SyncStatus> & { source?: string });
+      updateLocalServerVersionSignature(parsed, true);
+      return { status: parsed };
     }
 
     // Nếu gdqp_meta/status chưa tồn tại nhưng Cán bộ đã đăng nhập, thử đếm thực tế trên collection
@@ -316,8 +364,10 @@ export async function fetchCloudSyncStatusDetailed(): Promise<{
 /**
  * Đọc siêu dữ liệu đồng bộ từ Cloud Firestore
  */
-export async function fetchCloudSyncStatus(): Promise<SyncStatus | null> {
-  const res = await fetchCloudSyncStatusDetailed();
+export async function fetchCloudSyncStatus(
+  forceServer: boolean = false
+): Promise<SyncStatus | null> {
+  const res = await fetchCloudSyncStatusDetailed(forceServer);
   return res.status;
 }
 
@@ -369,48 +419,122 @@ export async function saveCloudSyncStatus(
   }
 }
 
+export interface PaginatedCertificatesResult {
+  records: CertificateRecord[];
+  lastCursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+  fromCache: boolean;
+}
+
 /**
- * Lấy danh sách chứng chỉ trên Cloud Firestore phục vụ Cán bộ quản lý & xóa từng dòng
+ * Phân trang danh sách chứng chỉ trên Cloud Firestore bằng .limit(20|50) + startAfter()
+ * Sử dụng getDocs() đọc 1 lần (không dùng onSnapshot) & ưu tiên cache cục bộ khi server chưa đổi.
  */
-export async function fetchCertificatesForAdmin(
-  limitCount: number = 50,
-  mssvPrefix: string = ''
-): Promise<CertificateRecord[]> {
+export async function fetchCertificatesPageForAdmin(options?: {
+  pageSize?: 20 | 50;
+  mssvPrefix?: string;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  forceServer?: boolean;
+}): Promise<PaginatedCertificatesResult> {
+  const safePageSize = options?.pageSize === 50 ? 50 : 20;
+  const mssvPrefix = options?.mssvPrefix || '';
+  const cursor = options?.cursor || null;
+  const forceServer = Boolean(options?.forceServer);
+
   try {
     const cleanPrefix = mssvPrefix.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
     const colRef = collection(db, COLLECTION_CERTIFICATES);
 
-    const q = cleanPrefix
-      ? query(
-          colRef,
+    const constraints = cleanPrefix
+      ? [
           where('mssv', '>=', cleanPrefix),
           where('mssv', '<=', cleanPrefix + '\uf8ff'),
           orderBy('mssv'),
-          limit(limitCount)
-        )
-      : query(
-          colRef,
+          ...(cursor ? [startAfter(cursor)] : []),
+          limit(safePageSize + 1),
+        ]
+      : [
           where('mssv', '>=', ''),
           where('mssv', '<=', '\uf8ff'),
           orderBy('mssv'),
-          limit(limitCount)
-        );
+          ...(cursor ? [startAfter(cursor)] : []),
+          limit(safePageSize + 1),
+        ];
 
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as CertificateRecord);
+    const q = query(colRef, ...constraints);
+
+    let snap: QuerySnapshot<DocumentData> | null = null;
+    if (!forceServer && isServerDataUnchanged()) {
+      try {
+        const cached = await getDocsFromCache(q);
+        if (!cached.empty) {
+          snap = cached;
+        }
+      } catch {
+        // Cache miss -> query below
+      }
+    }
+
+    if (!snap) {
+      snap = await getDocs(q);
+    }
+
+    const hasMore = snap.docs.length > safePageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, safePageSize) : snap.docs;
+    const lastCursor = pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null;
+
+    return {
+      records: pageDocs.map((d) => d.data() as CertificateRecord),
+      lastCursor,
+      hasMore,
+      fromCache: snap.metadata.fromCache,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, COLLECTION_CERTIFICATES);
   }
 }
 
 /**
- * Tìm kiếm theo Họ tên trực tiếp trên Cloud (phân trang khi Cán bộ Admin đã đăng nhập)
+ * Lấy 1 trang chứng chỉ đầu tiên cho Cán bộ quản lý (mặc định limit 20)
+ */
+export async function fetchCertificatesForAdmin(
+  limitCount: 20 | 50 = 20,
+  mssvPrefix: string = ''
+): Promise<CertificateRecord[]> {
+  const res = await fetchCertificatesPageForAdmin({
+    pageSize: limitCount,
+    mssvPrefix,
+  });
+  return res.records;
+}
+
+export interface PaginatedCloudNameSearchResult {
+  matches: CertificateRecord[];
+  lastCursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+  scannedCount: number;
+}
+
+/**
+ * Tìm kiếm theo Họ tên trên Cloud bằng phân trang limit(50) + startAfter()
+ * Tránh đọc toàn bộ hàng chục nghìn tài liệu chỉ trong 1 lần tìm kiếm.
  */
 export async function searchCertificatesByNameOnCloud(
   nameQuery: string,
-  maxMatches: number = 20
-): Promise<CertificateRecord[]> {
-  if (!auth.currentUser || !nameQuery.trim()) return [];
+  options?: {
+    maxMatches?: number;
+    maxPages?: number;
+    cursor?: QueryDocumentSnapshot<DocumentData> | null;
+    forceServer?: boolean;
+  }
+): Promise<PaginatedCloudNameSearchResult> {
+  if (!auth.currentUser || !nameQuery.trim()) {
+    return { matches: [], lastCursor: null, hasMore: false, scannedCount: 0 };
+  }
+  const maxMatches = options?.maxMatches ?? 20;
+  const maxPages = options?.maxPages ?? 4; // Tối đa 4 x 50 = 200 hồ sơ mỗi lần bấm tìm
+  const forceServer = Boolean(options?.forceServer);
+
   const norm = (s: string) =>
     String(s || '')
       .normalize('NFD')
@@ -422,14 +546,18 @@ export async function searchCertificatesByNameOnCloud(
       .trim();
 
   const target = norm(nameQuery);
-  if (!target) return [];
+  if (!target) {
+    return { matches: [], lastCursor: null, hasMore: false, scannedCount: 0 };
+  }
 
   const matches: CertificateRecord[] = [];
-  let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
-  const PAGE_SIZE = 1500;
+  let lastDoc: QueryDocumentSnapshot<DocumentData> | null = options?.cursor || null;
+  const PAGE_SIZE = 50;
   let pages = 0;
+  let scannedCount = 0;
+  let reachedEnd = false;
 
-  while (pages < 10 && matches.length < maxMatches) {
+  while (pages < maxPages && matches.length < maxMatches) {
     const q: Query<DocumentData> = lastDoc
       ? query(
           collection(db, COLLECTION_CERTIFICATES),
@@ -446,9 +574,28 @@ export async function searchCertificatesByNameOnCloud(
           orderBy('mssv'),
           limit(PAGE_SIZE)
         );
-    const snap: QuerySnapshot<DocumentData> = await getDocs(q);
-    if (snap.empty) break;
 
+    let snap: QuerySnapshot<DocumentData> | null = null;
+    if (!forceServer && isServerDataUnchanged()) {
+      try {
+        const cached = await getDocsFromCache(q);
+        if (!cached.empty) {
+          snap = cached;
+        }
+      } catch {
+        // Cache miss
+      }
+    }
+    if (!snap) {
+      snap = await getDocs(q);
+    }
+
+    if (snap.empty) {
+      reachedEnd = true;
+      break;
+    }
+
+    scannedCount += snap.docs.length;
     for (const d of snap.docs) {
       const rec = d.data() as CertificateRecord;
       if (norm(rec.hoVaTen || '').includes(target) || norm(rec.mssv || '').includes(target)) {
@@ -459,10 +606,18 @@ export async function searchCertificatesByNameOnCloud(
 
     lastDoc = snap.docs[snap.docs.length - 1];
     pages++;
-    if (snap.docs.length < PAGE_SIZE) break;
+    if (snap.docs.length < PAGE_SIZE) {
+      reachedEnd = true;
+      break;
+    }
   }
 
-  return matches;
+  return {
+    matches,
+    lastCursor: lastDoc,
+    hasMore: !reachedEnd && lastDoc !== null,
+    scannedCount,
+  };
 }
 
 /**
@@ -576,6 +731,7 @@ export async function saveRecordsToCloud(
       () => setDoc(doc(db, COLLECTION_META, DOC_STATUS), statusData, { merge: true }),
       8000
     );
+    updateLocalServerVersionSignature(statusData, false);
 
     if (onProgress) {
       onProgress(`Đã lưu trữ vĩnh viễn ${uploaded.toLocaleString('vi-VN')} chứng chỉ lên đám mây!`, 100);
@@ -669,6 +825,7 @@ export async function appendRecordsToCloud(
       () => setDoc(doc(db, COLLECTION_META, DOC_STATUS), statusData, { merge: true }),
       8000
     );
+    updateLocalServerVersionSignature(statusData, false);
 
     if (onProgress) {
       onProgress(
@@ -747,6 +904,7 @@ export async function deleteRecordFromCloud(mssv: string): Promise<{ success: bo
       () => setDoc(doc(db, COLLECTION_META, DOC_STATUS), updatedStatus, { merge: true }),
       8000
     );
+    updateLocalServerVersionSignature(updatedStatus, false);
 
     return { success: true, totalInCloud };
   } catch (err: unknown) {
@@ -776,45 +934,51 @@ export async function clearAllCertificatesFromCloud(
     return { success: false, error: QUOTA_EXCEEDED_VI_MESSAGE };
   }
   try {
-    if (onProgress) onProgress('Đang tải danh sách tài liệu cần xóa trên Cloud...', 10);
-    const snap = await getDocs(
-      query(
-        collection(db, COLLECTION_CERTIFICATES),
-        where('mssv', '>=', ''),
-        where('mssv', '<=', '\uf8ff')
-      )
-    );
-    const total = snap.docs.length;
+    if (onProgress) onProgress('Đang đếm và xóa phân trang dữ liệu trên Cloud...', 5);
 
-    if (total > 0) {
-      const BATCH_SIZE = 450;
-      const CONCURRENCY = 4;
-      const batches: { batch: ReturnType<typeof writeBatch>; count: number }[] = [];
+    let estimatedTotal = 0;
+    try {
+      estimatedTotal = await countCertificatesOnCloud();
+    } catch {
+      estimatedTotal = 0;
+    }
 
-      for (let i = 0; i < total; i += BATCH_SIZE) {
-        const chunk = snap.docs.slice(i, i + BATCH_SIZE);
-        const batch = writeBatch(db);
-        for (const docSnap of chunk) {
-          batch.delete(docSnap.ref);
-        }
-        batches.push({ batch, count: chunk.length });
+    const PAGE_DELETE_SIZE = 400;
+    let deleted = 0;
+
+    while (true) {
+      const pageSnap = await getDocs(
+        query(
+          collection(db, COLLECTION_CERTIFICATES),
+          where('mssv', '>=', ''),
+          where('mssv', '<=', '\uf8ff'),
+          orderBy('mssv'),
+          limit(PAGE_DELETE_SIZE)
+        )
+      );
+      if (pageSnap.empty) break;
+
+      const batch = writeBatch(db);
+      for (const docSnap of pageSnap.docs) {
+        batch.delete(docSnap.ref);
       }
+      await runWriteWithQuotaGuard(() => batch.commit(), 15000);
+      deleted += pageSnap.docs.length;
 
-      let deleted = 0;
-      for (let i = 0; i < batches.length; i += CONCURRENCY) {
-        const group = batches.slice(i, i + CONCURRENCY);
-        await runWriteWithQuotaGuard(
-          () => Promise.all(group.map((g) => g.batch.commit())),
-          15000
+      const pct =
+        estimatedTotal > 0
+          ? Math.min(95, 5 + Math.round((deleted / estimatedTotal) * 88))
+          : 50;
+      if (onProgress) {
+        onProgress(
+          `Đang xóa phân trang: ${deleted.toLocaleString('vi-VN')}${
+            estimatedTotal > 0 ? `/${estimatedTotal.toLocaleString('vi-VN')}` : ''
+          } chứng chỉ...`,
+          pct
         );
-        deleted += group.reduce((sum, g) => sum + g.count, 0);
-
-        const pct = Math.min(95, Math.round((deleted / total) * 90));
-        if (onProgress) {
-          onProgress(`Đang xóa tài liệu đám mây: ${deleted.toLocaleString('vi-VN')}/${total.toLocaleString('vi-VN')}...`, pct);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 0));
       }
+      if (pageSnap.docs.length < PAGE_DELETE_SIZE) break;
+      await new Promise((resolve) => setTimeout(resolve, 0));
     }
 
     const emptyStatus: SyncStatus = {
@@ -828,6 +992,7 @@ export async function clearAllCertificatesFromCloud(
       () => setDoc(doc(db, COLLECTION_META, DOC_STATUS), emptyStatus),
       8000
     );
+    updateLocalServerVersionSignature(emptyStatus, false);
 
     if (onProgress) onProgress('Đã xóa sạch toàn bộ danh sách chứng chỉ trên Cloud Firebase!', 100);
     return { success: true };
@@ -900,20 +1065,51 @@ export async function deleteRecordsByFileNameFromCloud(
       onProgress(`Đang tìm hồ sơ thuộc file [${targetFile}] trên Cloud...`, 10);
     }
 
-    let targetDocs: QueryDocumentSnapshot<DocumentData>[] = [];
-    try {
-      const snap = await getDocs(
-        query(collection(db, COLLECTION_CERTIFICATES), where('fileName', '==', targetFile))
-      );
-      targetDocs = snap.docs;
-    } catch (queryErr: unknown) {
-      const errMsg = (queryErr instanceof Error ? queryErr.message : String(queryErr)).toLowerCase();
-      if (!errMsg.includes('permission') && !errMsg.includes('insufficient')) {
-        throw queryErr;
+    const PAGE_DELETE_SIZE = 400;
+    let deletedTotal = 0;
+    let useMssvScanFallback = false;
+
+    while (true) {
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, COLLECTION_CERTIFICATES),
+            where('fileName', '==', targetFile),
+            limit(PAGE_DELETE_SIZE)
+          )
+        );
+        if (snap.empty) break;
+
+        const batch = writeBatch(db);
+        for (const d of snap.docs) {
+          batch.delete(d.ref);
+        }
+        await runWriteWithQuotaGuard(() => batch.commit(), 15000);
+        deletedTotal += snap.docs.length;
+        if (onProgress) {
+          onProgress(
+            `Đang xóa dữ liệu [${targetFile}]: ${deletedTotal.toLocaleString('vi-VN')} hồ sơ...`,
+            Math.min(88, 15 + Math.round(deletedTotal / 20))
+          );
+        }
+        if (snap.docs.length < PAGE_DELETE_SIZE) break;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      } catch (queryErr: unknown) {
+        const errMsg = (queryErr instanceof Error ? queryErr.message : String(queryErr)).toLowerCase();
+        if (!errMsg.includes('permission') && !errMsg.includes('insufficient')) {
+          throw queryErr;
+        }
+        useMssvScanFallback = true;
+        break;
       }
-      // Fallback phân trang theo mssv nếu Rules dự án tùy chỉnh chưa mở query theo fileName
+    }
+
+    if (useMssvScanFallback) {
       let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
       let scanned = 0;
+      const SCAN_PAGE_SIZE = 50;
+      let pendingToDelete: QueryDocumentSnapshot<DocumentData>[] = [];
+
       while (true) {
         const pageQuery: Query<DocumentData> = lastDoc
           ? query(
@@ -922,14 +1118,14 @@ export async function deleteRecordsByFileNameFromCloud(
               where('mssv', '<=', '\uf8ff'),
               orderBy('mssv'),
               startAfter(lastDoc),
-              limit(2500)
+              limit(SCAN_PAGE_SIZE)
             )
           : query(
               collection(db, COLLECTION_CERTIFICATES),
               where('mssv', '>=', ''),
               where('mssv', '<=', '\uf8ff'),
               orderBy('mssv'),
-              limit(2500)
+              limit(SCAN_PAGE_SIZE)
             );
         const pageSnap: QuerySnapshot<DocumentData> = await getDocs(pageQuery);
         if (pageSnap.empty) break;
@@ -937,54 +1133,41 @@ export async function deleteRecordsByFileNameFromCloud(
         for (const d of pageSnap.docs) {
           const fn = String((d.data() as Partial<CertificateRecord>).fileName || '').trim();
           if (fn === targetFile) {
-            targetDocs.push(d);
+            pendingToDelete.push(d);
           }
         }
         scanned += pageSnap.docs.length;
-        if (onProgress) {
-          onProgress(`Đang quét tìm hồ sơ thuộc [${targetFile}]: ${scanned.toLocaleString('vi-VN')}...`, 25);
+        if (pendingToDelete.length >= 400) {
+          const batch = writeBatch(db);
+          for (const d of pendingToDelete.splice(0, 400)) {
+            batch.delete(d.ref);
+            deletedTotal++;
+          }
+          await runWriteWithQuotaGuard(() => batch.commit(), 15000);
         }
-        lastDoc = pageSnap.docs[pageSnap.docs.length - 1];
-        if (pageSnap.docs.length < 2500) break;
-      }
-    }
-
-    const totalToDelete = targetDocs.length;
-    if (totalToDelete > 0) {
-      const BATCH_SIZE = 450;
-      const CONCURRENCY = 4;
-      const batches: { batch: ReturnType<typeof writeBatch>; count: number }[] = [];
-
-      for (let i = 0; i < totalToDelete; i += BATCH_SIZE) {
-        const chunk = targetDocs.slice(i, i + BATCH_SIZE);
-        const batch = writeBatch(db);
-        for (const d of chunk) {
-          batch.delete(d.ref);
-        }
-        batches.push({ batch, count: chunk.length });
-      }
-
-      let deleted = 0;
-      for (let i = 0; i < batches.length; i += CONCURRENCY) {
-        const group = batches.slice(i, i + CONCURRENCY);
-        await runWriteWithQuotaGuard(
-          () => Promise.all(group.map((g) => g.batch.commit())),
-          15000
-        );
-        deleted += group.reduce((sum, g) => sum + g.count, 0);
-
-        const pct = Math.min(92, 25 + Math.round((deleted / totalToDelete) * 65));
         if (onProgress) {
           onProgress(
-            `Đang xóa dữ liệu [${targetFile}]: ${deleted.toLocaleString('vi-VN')}/${totalToDelete.toLocaleString('vi-VN')}...`,
-            pct
+            `Đang quét tìm hồ sơ [${targetFile}]: ${scanned.toLocaleString('vi-VN')} (đã xóa ${deletedTotal})...`,
+            50
           );
         }
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        lastDoc = pageSnap.docs[pageSnap.docs.length - 1];
+        if (pageSnap.docs.length < SCAN_PAGE_SIZE) break;
+      }
+
+      if (pendingToDelete.length > 0) {
+        const batch = writeBatch(db);
+        for (const d of pendingToDelete) {
+          batch.delete(d.ref);
+          deletedTotal++;
+        }
+        await runWriteWithQuotaGuard(() => batch.commit(), 15000);
       }
     }
 
-    const existingMeta = await fetchCloudSyncStatus();
+    const totalToDelete = deletedTotal;
+
+    const existingMeta = await fetchCloudSyncStatus(true);
     let totalInCloud = Math.max(0, (existingMeta?.totalRecords || 0) - totalToDelete);
     try {
       totalInCloud = await countCertificatesOnCloud();
@@ -1008,6 +1191,7 @@ export async function deleteRecordsByFileNameFromCloud(
       () => setDoc(doc(db, COLLECTION_META, DOC_STATUS), updatedStatus, { merge: true }),
       8000
     );
+    updateLocalServerVersionSignature(updatedStatus, false);
 
     if (onProgress) {
       onProgress(
@@ -1130,7 +1314,7 @@ export async function scanCloudDuplicates(
 
     const entries: CloudCertificateEntry[] = [];
     let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
-    const PAGE_SIZE = 2500;
+    const PAGE_SIZE = 50;
 
     while (true) {
       const pageQuery: Query<DocumentData> = lastDoc
@@ -1150,7 +1334,20 @@ export async function scanCloudDuplicates(
             limit(PAGE_SIZE)
           );
 
-      const snap: QuerySnapshot<DocumentData> = await getDocs(pageQuery);
+      let snap: QuerySnapshot<DocumentData> | null = null;
+      if (isServerDataUnchanged()) {
+        try {
+          const cached = await getDocsFromCache(pageQuery);
+          if (!cached.empty) {
+            snap = cached;
+          }
+        } catch {
+          // Cache miss -> query below
+        }
+      }
+      if (!snap) {
+        snap = await getDocs(pageQuery);
+      }
       if (snap.empty) break;
 
       for (const docSnap of snap.docs) {
@@ -1405,6 +1602,7 @@ export async function deleteMultipleCertificatesFromCloud(
       () => setDoc(doc(db, COLLECTION_META, DOC_STATUS), updatedStatus, { merge: true }),
       8000
     );
+    updateLocalServerVersionSignature(updatedStatus, false);
 
     if (onProgress) {
       onProgress(`Đã xóa ${deleted.toLocaleString('vi-VN')} bản ghi trùng lặp khỏi Cloud!`, 100);

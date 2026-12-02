@@ -15,6 +15,7 @@ import { AdminPasswordModal } from './components/AdminPasswordModal';
 import { SearchHistoryModal } from './components/SearchHistoryModal';
 import { CtuLogo } from './components/CtuLogo';
 import { CertificateRecord, SyncStatus } from './types/certificate';
+import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import {
   initStorage,
   hydrateFromIndexedDb,
@@ -72,6 +73,11 @@ export default function App() {
   const [cloudConnectionError, setCloudConnectionError] = useState<string | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [isCheckingCloud, setIsCheckingCloud] = useState(false);
+  const [cloudNameCursor, setCloudNameCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(
+    null
+  );
+  const [cloudNameHasMore, setCloudNameHasMore] = useState(false);
+  const [isLoadingMoreCloudNames, setIsLoadingMoreCloudNames] = useState(false);
   const [isWriteQuotaExhausted, setIsWriteQuotaExhausted] = useState(() =>
     hasFirestoreWriteQuotaExceeded()
   );
@@ -107,22 +113,30 @@ export default function App() {
     setIsCheckingCloud(true);
     try {
       const diag = await testFirestoreConnectionDetailed();
-      const metaRes = await fetchCloudSyncStatusDetailed();
+      let resolvedStatus = diag.syncStatus || null;
+      let statusError: string | undefined;
+
+      // Chỉ đọc thêm nếu server chưa có status hoặc bị offline (ưu tiên đọc từ Offline Cache)
+      if (!resolvedStatus) {
+        const metaRes = await fetchCloudSyncStatusDetailed(!diag.ok);
+        resolvedStatus = metaRes.status;
+        statusError = metaRes.error;
+      }
 
       if (!diag.ok) {
         setCloudConnectionError(
           diag.errorMessage ||
             `Không thể kết nối Cloud Firestore (${diag.projectId} / ${diag.databaseId}).`
         );
-      } else if (metaRes.error) {
-        setCloudConnectionError(metaRes.error);
+      } else if (statusError) {
+        setCloudConnectionError(statusError);
       } else {
         setCloudConnectionError(null);
       }
 
-      if (metaRes.status && metaRes.status.totalRecords >= 0) {
-        setSyncStatus(metaRes.status);
-        saveSyncStatus(metaRes.status);
+      if (resolvedStatus && resolvedStatus.totalRecords >= 0) {
+        setSyncStatus(resolvedStatus);
+        saveSyncStatus(resolvedStatus);
       }
     } catch (err) {
       console.warn('Đang sử dụng bộ nhớ đệm cục bộ:', err);
@@ -224,6 +238,8 @@ export default function App() {
     setMatchingList([]);
     setNotFoundMssv(null);
     setSearchError(null);
+    setCloudNameCursor(null);
+    setCloudNameHasMore(false);
 
     // Firebase Cloud Firestore + High-speed IndexedDB / RAM Index
     let match: CertificateRecord | null = null;
@@ -257,14 +273,19 @@ export default function App() {
     // Name / Partial search in loaded index
     let nameMatches = lookupByMssvOrName(trimmed);
 
-    // If Admin is signed in and searching by name on a fresh browser (e.g. Vercel), search Cloud pages
+    // If Admin is signed in and searching by name on a fresh browser, search Cloud in pages of 50 (startAfter)
     if (nameMatches.length === 0 && !looksLikeMssv && isLoggedInGoogle) {
       try {
-        const cloudMatches = await searchCertificatesByNameOnCloud(trimmed, 20);
-        cloudMatches.forEach(cacheRecord);
+        const cloudPageRes = await searchCertificatesByNameOnCloud(trimmed, {
+          maxMatches: 20,
+          maxPages: 4,
+        });
+        cloudPageRes.matches.forEach(cacheRecord);
+        setCloudNameCursor(cloudPageRes.lastCursor);
+        setCloudNameHasMore(cloudPageRes.hasMore);
         nameMatches = lookupByMssvOrName(trimmed);
-        if (nameMatches.length === 0 && cloudMatches.length > 0) {
-          nameMatches = cloudMatches;
+        if (nameMatches.length === 0 && cloudPageRes.matches.length > 0) {
+          nameMatches = cloudPageRes.matches;
         }
       } catch {
         // ignore
@@ -287,6 +308,36 @@ export default function App() {
       recordSearchEventToServer(null, cleanUpper).catch(console.warn);
     }
     setIsSearching(false);
+  };
+
+  const handleLoadMoreCloudNameMatches = async (queryText: string) => {
+    if (!queryText.trim() || !cloudNameCursor || !cloudNameHasMore || !isLoggedInGoogle) return;
+    setIsLoadingMoreCloudNames(true);
+    try {
+      const nextRes = await searchCertificatesByNameOnCloud(queryText, {
+        maxMatches: 20,
+        maxPages: 4,
+        cursor: cloudNameCursor,
+      });
+      nextRes.matches.forEach(cacheRecord);
+      setCloudNameCursor(nextRes.lastCursor);
+      setCloudNameHasMore(nextRes.hasMore);
+
+      const merged = lookupByMssvOrName(queryText);
+      if (merged.length === 1) {
+        setResult(merged[0]);
+        setMatchingList([]);
+        setNotFoundMssv(null);
+        recordSearchEventToServer(merged[0], merged[0].mssv).catch(console.warn);
+      } else if (merged.length > 1) {
+        setMatchingList(merged);
+        setNotFoundMssv(null);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setIsLoadingMoreCloudNames(false);
+    }
   };
 
   const handleSelectMatchingRecord = (record: CertificateRecord) => {
@@ -512,6 +563,22 @@ export default function App() {
                   </strong>
                   <span>{searchError}</span>
                 </div>
+              </div>
+            )}
+            {cloudNameHasMore && cloudNameCursor && isLoggedInGoogle && (
+              <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 text-xs text-[#002855] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <span>
+                  Đã dò 200 hồ sơ đầu tiên theo phân trang tối ưu (tiết kiệm lượt đọc). Bạn muốn dò tiếp trang kế tiếp trên Cloud cho "{notFoundMssv}"?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleLoadMoreCloudNameMatches(notFoundMssv)}
+                  disabled={isLoadingMoreCloudNames}
+                  className="shrink-0 inline-flex items-center gap-1.5 bg-[#004B8D] hover:bg-[#00529C] text-white font-bold px-3.5 py-2 rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMoreCloudNames ? 'animate-spin' : ''}`} />
+                  <span>{isLoadingMoreCloudNames ? 'Đang dò tiếp...' : 'Tìm tiếp 200 hồ sơ sau'}</span>
+                </button>
               </div>
             )}
             <NotFoundState
